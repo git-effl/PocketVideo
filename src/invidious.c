@@ -314,23 +314,11 @@ int invidious_fetch_trending(const char *instance, VideoList *out_list) {
     snprintf(out_list->instance, sizeof(out_list->instance), "%s", base_url);
 
     char endpoint[512];
-    /* 1. Primary: Invidious /api/v1/popular (Main page popular feed) */
+    /* Primary: Invidious /api/v1/popular (Main page popular feed) */
     snprintf(endpoint, sizeof(endpoint), "%s/api/v1/popular", base_url);
     fetch_invidious_array_endpoint(endpoint, out_list);
 
-    /* 2. Secondary fallback: /api/v1/trending if popular is empty */
-    if (out_list->count == 0) {
-        snprintf(endpoint, sizeof(endpoint), "%s/api/v1/trending", base_url);
-        fetch_invidious_array_endpoint(endpoint, out_list);
-    }
-
-    /* 3. Tertiary fallback: Invidious standard /api/v1/search?q= */
-    if (out_list->count == 0) {
-        snprintf(endpoint, sizeof(endpoint), "%s/api/v1/search?q=music", base_url);
-        fetch_invidious_array_endpoint(endpoint, out_list);
-    }
-
-    inv_log("[Invidious] Loaded %d popular/trending videos.", out_list->count);
+    inv_log("[Invidious] Loaded %d popular videos.", out_list->count);
     return out_list->count;
 }
 
