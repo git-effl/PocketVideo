@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <setjmp.h>
+#include <png.h>
+#include <jpeglib.h>
 
 #if defined(__has_include)
   #if __has_include(<ft2build.h>)
@@ -18,19 +21,37 @@
   #endif
 #endif
 
-vita2d_texture *g_tex_bg           = NULL;
-vita2d_texture *g_tex_bubble_glass = NULL;
+SDL_Texture *g_tex_bg           = NULL;
+SDL_Texture *g_tex_bubble_glass = NULL;
 
-vita2d_font *g_font_noto           = NULL;
-vita2d_font *g_font_jp             = NULL;
-vita2d_font *g_font_emoji          = NULL;
-vita2d_pvf  *g_font_pvf_fallback   = NULL;
-static int   s_colr_emoji_ready    = 0;
+static SDL_Window   *s_window           = NULL;
+static SDL_Renderer *s_renderer         = NULL;
+static int           s_colr_emoji_ready = 0;
 
 #ifdef PV_HAS_FREETYPE
-static FT_Library s_ft_lib   = NULL;
-static FT_Face    s_ft_noto  = NULL;
-static FT_Face    s_ft_jp    = NULL;
+static FT_Library    s_ft_lib   = NULL;
+static FT_Face       s_ft_noto  = NULL;
+static FT_Face       s_ft_jp    = NULL;
+static FT_Face       s_last_face = NULL;
+static unsigned int  s_last_size = 0;
+
+#define GLYPH_CACHE_SIZE 256
+typedef struct {
+    FT_Face      face;
+    uint32_t     cp;
+    unsigned int size;
+    uint32_t     last_used;
+    int          valid;
+    int          width;
+    int          height;
+    int          bearing_x;
+    int          bearing_y;
+    float        advance_x;
+    SDL_Texture *tex;
+} GlyphCacheEntry;
+
+static GlyphCacheEntry s_glyph_cache[GLYPH_CACHE_SIZE];
+static uint32_t        s_glyph_tick = 1;
 
 static FT_Face load_ft_face_dual(const char *app0_path, const char *rel_path) {
     if (!s_ft_lib) return NULL;
@@ -45,11 +66,313 @@ static FT_Face load_ft_face_dual(const char *app0_path, const char *rel_path) {
 typedef struct {
     char key[256];
     int attempted;
-    vita2d_texture *tex;
+    SDL_Texture *tex;
 } ThumbCacheEntry;
 
 static ThumbCacheEntry s_thumb_cache[THUMB_CACHE_SIZE];
 static int s_thumb_next = 0;
+
+/* --- SDL2 CPU Software Drawing Primitives --- */
+
+static inline void pv_set_color(unsigned int col) {
+    if (!s_renderer) return;
+    Uint8 r = (Uint8)(col & 0xFFu);
+    Uint8 g = (Uint8)((col >> 8) & 0xFFu);
+    Uint8 b = (Uint8)((col >> 16) & 0xFFu);
+    Uint8 a = (Uint8)((col >> 24) & 0xFFu);
+    SDL_SetRenderDrawColor(s_renderer, r, g, b, a);
+}
+
+static void pv_fill_rect(float x, float y, float w, float h, unsigned int col) {
+    if (!s_renderer || w <= 0.0f || h <= 0.0f) return;
+    pv_set_color(col);
+    SDL_Rect r;
+    r.x = (int)lroundf(x);
+    r.y = (int)lroundf(y);
+    r.w = (int)lroundf(w);
+    r.h = (int)lroundf(h);
+    SDL_RenderFillRect(s_renderer, &r);
+}
+
+static void pv_draw_line(float x1, float y1, float x2, float y2, unsigned int col) {
+    if (!s_renderer) return;
+    pv_set_color(col);
+    SDL_RenderDrawLine(s_renderer, (int)lroundf(x1), (int)lroundf(y1),
+                       (int)lroundf(x2), (int)lroundf(y2));
+}
+
+static void pv_draw_rect_border(float x, float y, float w, float h, unsigned int col) {
+    pv_draw_line(x, y, x + w, y, col);
+    pv_draw_line(x, y + h, x + w, y + h, col);
+    pv_draw_line(x, y, x, y + h, col);
+    pv_draw_line(x + w, y, x + w, y + h, col);
+}
+
+static void pv_fill_circle(float cx, float cy, float radius, unsigned int col) {
+    if (!s_renderer || radius <= 0.0f) return;
+    pv_set_color(col);
+    int r_i = (int)ceilf(radius);
+    int cx_i = (int)lroundf(cx);
+    int cy_i = (int)lroundf(cy);
+    float r2 = radius * radius;
+    for (int dy = -r_i; dy <= r_i; dy++) {
+        float rem = r2 - (float)(dy * dy);
+        if (rem < 0.0f) continue;
+        int dx = (int)sqrtf(rem);
+        SDL_RenderDrawLine(s_renderer, cx_i - dx, cy_i + dy, cx_i + dx, cy_i + dy);
+    }
+}
+
+static void pv_draw_texture(SDL_Texture *tex, float x, float y) {
+    if (!s_renderer || !tex) return;
+    int tw = 0, th = 0;
+    if (SDL_QueryTexture(tex, NULL, NULL, &tw, &th) != 0) return;
+    SDL_Rect dst = { (int)lroundf(x), (int)lroundf(y), tw, th };
+    SDL_RenderCopy(s_renderer, tex, NULL, &dst);
+}
+
+static void pv_draw_texture_scale(SDL_Texture *tex, float x, float y, float sx, float sy) {
+    if (!s_renderer || !tex) return;
+    int tw = 0, th = 0;
+    if (SDL_QueryTexture(tex, NULL, NULL, &tw, &th) != 0) return;
+    SDL_Rect dst;
+    dst.x = (int)lroundf(x);
+    dst.y = (int)lroundf(y);
+    dst.w = (int)lroundf((float)tw * sx);
+    dst.h = (int)lroundf((float)th * sy);
+    if (dst.w <= 0 || dst.h <= 0) return;
+    SDL_RenderCopy(s_renderer, tex, NULL, &dst);
+}
+
+static SDL_Texture *pv_create_texture_rgba(const uint8_t *rgba, int w, int h, int use_blend) {
+    if (!s_renderer || !rgba || w <= 0 || h <= 0) return NULL;
+    SDL_Texture *tex = SDL_CreateTexture(s_renderer,
+                                         SDL_PIXELFORMAT_ABGR8888,
+                                         SDL_TEXTUREACCESS_STATIC,
+                                         w, h);
+    if (!tex) return NULL;
+    if (SDL_UpdateTexture(tex, NULL, rgba, w * 4) != 0) {
+        SDL_DestroyTexture(tex);
+        return NULL;
+    }
+    SDL_SetTextureBlendMode(tex, use_blend ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
+    return tex;
+}
+
+/* --- Image Decoding (libpng / libjpeg -> CPU SDL_Texture) --- */
+
+typedef struct {
+    const unsigned char *data;
+    size_t size;
+    size_t offset;
+} PngMemReader;
+
+static void png_mem_read_cb(png_structp png_ptr, png_bytep out, png_size_t count) {
+    PngMemReader *reader = (PngMemReader *)png_get_io_ptr(png_ptr);
+    if (!reader || reader->offset + count > reader->size) {
+        png_error(png_ptr, "Unexpected EOF in PNG buffer");
+        return;
+    }
+    memcpy(out, reader->data + reader->offset, count);
+    reader->offset += count;
+}
+
+static SDL_Texture *load_png_buffer(const unsigned char *data, size_t size) {
+    if (!s_renderer || !data || size < 8) return NULL;
+    if (png_sig_cmp(data, 0, 8) != 0) return NULL;
+
+    png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (!png_ptr) return NULL;
+
+    png_infop info_ptr = png_create_info_struct(png_ptr);
+    if (!info_ptr) {
+        png_destroy_read_struct(&png_ptr, NULL, NULL);
+        return NULL;
+    }
+
+    unsigned char * volatile pixels = NULL;
+    png_bytep * volatile rows = NULL;
+    SDL_Texture *tex = NULL;
+
+    if (setjmp(png_jmpbuf(png_ptr))) {
+        free((void *)rows);
+        free((void *)pixels);
+        png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+        return NULL;
+    }
+
+    PngMemReader reader;
+    reader.data = data;
+    reader.size = size;
+    reader.offset = 0;
+    png_set_read_fn(png_ptr, &reader, png_mem_read_cb);
+    png_read_info(png_ptr, info_ptr);
+
+    png_uint_32 w = png_get_image_width(png_ptr, info_ptr);
+    png_uint_32 h = png_get_image_height(png_ptr, info_ptr);
+    int bit_depth = png_get_bit_depth(png_ptr, info_ptr);
+    int color_type = png_get_color_type(png_ptr, info_ptr);
+    int has_trns = (png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS) != 0);
+
+    if (w == 0 || h == 0 || w > 4096 || h > 4096) {
+        png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+        return NULL;
+    }
+
+    if (bit_depth == 16) png_set_strip_16(png_ptr);
+    if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png_ptr);
+    if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png_ptr);
+    if (has_trns) png_set_tRNS_to_alpha(png_ptr);
+    if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) {
+        png_set_gray_to_rgb(png_ptr);
+    }
+    if (color_type == PNG_COLOR_TYPE_RGB ||
+        color_type == PNG_COLOR_TYPE_GRAY ||
+        (color_type == PNG_COLOR_TYPE_PALETTE && !has_trns)) {
+        png_set_add_alpha(png_ptr, 0xFF, PNG_FILLER_AFTER);
+    }
+
+    png_set_interlace_handling(png_ptr);
+    png_read_update_info(png_ptr, info_ptr);
+
+    size_t row_bytes = (size_t)w * 4u;
+    pixels = (unsigned char *)malloc(row_bytes * (size_t)h);
+    rows = (png_bytep *)malloc(sizeof(png_bytep) * (size_t)h);
+    if (!pixels || !rows) {
+        free((void *)rows);
+        free((void *)pixels);
+        png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+        return NULL;
+    }
+
+    for (png_uint_32 y = 0; y < h; y++) {
+        rows[y] = (png_bytep)(pixels + (size_t)y * row_bytes);
+    }
+    png_read_image(png_ptr, (png_bytep *)rows);
+    png_read_end(png_ptr, NULL);
+
+    int use_blend = (color_type == PNG_COLOR_TYPE_RGBA ||
+                     color_type == PNG_COLOR_TYPE_GRAY_ALPHA ||
+                     has_trns);
+    tex = pv_create_texture_rgba((const uint8_t *)pixels, (int)w, (int)h, use_blend);
+
+    free((void *)rows);
+    free((void *)pixels);
+    png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
+    return tex;
+}
+
+static SDL_Texture *load_png_file(const char *path) {
+    if (!path || path[0] == '\0') return NULL;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    long fsize = ftell(fp);
+    if (fsize <= 0 || fsize > 16 * 1024 * 1024) {
+        fclose(fp);
+        return NULL;
+    }
+    rewind(fp);
+    unsigned char *buf = (unsigned char *)malloc((size_t)fsize);
+    if (!buf) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t got = fread(buf, 1, (size_t)fsize, fp);
+    fclose(fp);
+    SDL_Texture *tex = (got == (size_t)fsize) ? load_png_buffer(buf, got) : NULL;
+    free(buf);
+    return tex;
+}
+
+struct PvJpegErrorMgr {
+    struct jpeg_error_mgr pub;
+    jmp_buf setjmp_buffer;
+};
+
+static void pv_jpeg_error_exit(j_common_ptr cinfo) {
+    struct PvJpegErrorMgr *myerr = (struct PvJpegErrorMgr *)cinfo->err;
+    longjmp(myerr->setjmp_buffer, 1);
+}
+
+static SDL_Texture *load_jpeg_buffer(const unsigned char *data, size_t size) {
+    if (!s_renderer || !data || size < 4) return NULL;
+    if (data[0] != 0xFF || data[1] != 0xD8) return NULL;
+
+    struct jpeg_decompress_struct cinfo;
+    struct PvJpegErrorMgr jerr;
+    uint8_t * volatile rgba = NULL;
+    uint8_t * volatile row_buf = NULL;
+    SDL_Texture *tex = NULL;
+
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = pv_jpeg_error_exit;
+
+    if (setjmp(jerr.setjmp_buffer)) {
+        jpeg_destroy_decompress(&cinfo);
+        free((void *)row_buf);
+        free((void *)rgba);
+        return NULL;
+    }
+
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, (unsigned char *)data, (unsigned long)size);
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        return NULL;
+    }
+
+    cinfo.out_color_space = JCS_RGB;
+    jpeg_start_decompress(&cinfo);
+
+    int w = (int)cinfo.output_width;
+    int h = (int)cinfo.output_height;
+    int comps = (int)cinfo.output_components;
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || comps < 3) {
+        jpeg_finish_decompress(&cinfo);
+        jpeg_destroy_decompress(&cinfo);
+        return NULL;
+    }
+
+    size_t row_stride = (size_t)w * (size_t)comps;
+    row_buf = (uint8_t *)malloc(row_stride);
+    rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
+    if (!row_buf || !rgba) {
+        free((void *)row_buf);
+        free((void *)rgba);
+        jpeg_destroy_decompress(&cinfo);
+        return NULL;
+    }
+
+    JSAMPROW row_ptrs[1];
+    row_ptrs[0] = (JSAMPROW)row_buf;
+    int row_idx = 0;
+    while (cinfo.output_scanline < cinfo.output_height) {
+        jpeg_read_scanlines(&cinfo, row_ptrs, 1);
+        const uint8_t *src = (const uint8_t *)row_buf;
+        uint8_t *dst = (uint8_t *)rgba + (size_t)row_idx * (size_t)w * 4u;
+        for (int x = 0; x < w; x++) {
+            dst[x * 4 + 0] = src[x * comps + 0];
+            dst[x * 4 + 1] = src[x * comps + 1];
+            dst[x * 4 + 2] = src[x * comps + 2];
+            dst[x * 4 + 3] = 255;
+        }
+        row_idx++;
+    }
+
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+
+    tex = pv_create_texture_rgba((const uint8_t *)rgba, w, h, 0);
+    free((void *)row_buf);
+    free((void *)rgba);
+    return tex;
+}
+
+/* --- Formatting & Helpers --- */
 
 static void format_views_commas(long long val, char *buf, size_t max_len) {
     if (!buf || max_len == 0) return;
@@ -79,53 +402,80 @@ static void format_views_commas(long long val, char *buf, size_t max_len) {
 static void draw_button_box(float x, float y, float w, float h,
                             unsigned int bg_col, unsigned int border_col,
                             const char *label, unsigned int text_col, unsigned int font_size) {
-    vita2d_draw_rectangle(x, y, w, h, bg_col);
-    vita2d_draw_line(x, y, x + w, y, border_col);
-    vita2d_draw_line(x, y + h, x + w, y + h, border_col);
-    vita2d_draw_line(x, y, x, y + h, border_col);
-    vita2d_draw_line(x + w, y, x + w, y + h, border_col);
+    pv_fill_rect(x, y, w, h, bg_col);
+    pv_draw_rect_border(x, y, w, h, border_col);
     if (label) {
         ui_draw_text_centered(x + (w * 0.5f), y + (h * 0.5f) + (font_size * 0.35f),
                               text_col, font_size, label);
     }
 }
 
+/* --- UI Lifecycle --- */
+
+SDL_Renderer *ui_get_renderer(void) {
+    return s_renderer;
+}
+
+void ui_begin_frame(void) {
+    if (!s_renderer) return;
+    pv_set_color(COLOR_BRAND_NAVY);
+    SDL_RenderClear(s_renderer);
+}
+
+void ui_end_frame(void) {
+    if (!s_renderer) return;
+    SDL_RenderPresent(s_renderer);
+}
+
 int ui_init(void) {
-    vita2d_init();
-    vita2d_set_clear_color(COLOR_BRAND_NAVY);
+    SDL_SetMainReady();
+    SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
+    SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
+
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        return -1;
+    }
+
+    s_window = SDL_CreateWindow("PocketVideo",
+                                SDL_WINDOWPOS_UNDEFINED,
+                                SDL_WINDOWPOS_UNDEFINED,
+                                SCREEN_WIDTH, SCREEN_HEIGHT, 0);
+    if (!s_window) {
+        SDL_Quit();
+        return -1;
+    }
+
+    s_renderer = SDL_CreateRenderer(s_window, -1, SDL_RENDERER_SOFTWARE);
+    if (!s_renderer) {
+        SDL_DestroyWindow(s_window);
+        s_window = NULL;
+        SDL_Quit();
+        return -1;
+    }
+
+    SDL_SetRenderDrawBlendMode(s_renderer, SDL_BLENDMODE_BLEND);
     memset(s_thumb_cache, 0, sizeof(s_thumb_cache));
 
-    /* 1. NotoSans-Regular.ttf for Latin, Cyrillic, Greek, Numbers & Symbols */
-    g_font_noto = vita2d_load_font_file("app0:assets/fonts/NotoSans-Regular.ttf");
-    if (!g_font_noto) {
-        g_font_noto = vita2d_load_font_file("assets/fonts/NotoSans-Regular.ttf");
+#ifdef PV_HAS_FREETYPE
+    memset(s_glyph_cache, 0, sizeof(s_glyph_cache));
+    if (FT_Init_FreeType(&s_ft_lib) == 0) {
+        /* 1. NotoSans-Regular.ttf for Latin, Cyrillic, Greek, Numbers & Symbols */
+        s_ft_noto = load_ft_face_dual("app0:assets/fonts/NotoSans-Regular.ttf",
+                                      "assets/fonts/NotoSans-Regular.ttf");
+        /* 2. NotoSansJP-Regular.ttf for Japanese Kanji, Hiragana & Katakana */
+        s_ft_jp = load_ft_face_dual("app0:assets/fonts/NotoSansJP-Regular.ttf",
+                                    "assets/fonts/NotoSansJP-Regular.ttf");
     }
-
-    /* 2. NotoSansJP-Regular.ttf for Japanese Kanji, Hiragana & Katakana */
-    g_font_jp = vita2d_load_font_file("app0:assets/fonts/NotoSansJP-Regular.ttf");
-    if (!g_font_jp) {
-        g_font_jp = vita2d_load_font_file("assets/fonts/NotoSansJP-Regular.ttf");
-    }
+#endif
 
     /* 3. NotoColorEmoji-Regular.ttf via COLRv1 + CPAL + FreeType RGBA renderer */
     s_colr_emoji_ready = (emoji_colr_init() == 0);
 
-    if (!g_font_noto && !g_font_jp) {
-        g_font_pvf_fallback = vita2d_load_default_pvf();
-    }
+    g_tex_bg = load_png_file("app0:assets/textures/bg.png");
+    if (!g_tex_bg) g_tex_bg = load_png_file("assets/textures/bg.png");
 
-#ifdef PV_HAS_FREETYPE
-    if (FT_Init_FreeType(&s_ft_lib) == 0) {
-        if (g_font_noto) s_ft_noto = load_ft_face_dual("app0:assets/fonts/NotoSans-Regular.ttf",   "assets/fonts/NotoSans-Regular.ttf");
-        if (g_font_jp)   s_ft_jp   = load_ft_face_dual("app0:assets/fonts/NotoSansJP-Regular.ttf", "assets/fonts/NotoSansJP-Regular.ttf");
-    }
-#endif
-
-    g_tex_bg = vita2d_load_PNG_file("app0:assets/textures/bg.png");
-    if (!g_tex_bg) g_tex_bg = vita2d_load_PNG_file("assets/textures/bg.png");
-
-    g_tex_bubble_glass = vita2d_load_PNG_file("app0:assets/textures/bubble_glass.png");
-    if (!g_tex_bubble_glass) g_tex_bubble_glass = vita2d_load_PNG_file("assets/textures/bubble_glass.png");
+    g_tex_bubble_glass = load_png_file("app0:assets/textures/bubble_glass.png");
+    if (!g_tex_bubble_glass) g_tex_bubble_glass = load_png_file("assets/textures/bubble_glass.png");
 
     return 0;
 }
@@ -133,7 +483,7 @@ int ui_init(void) {
 void ui_clear_thumbnails(void) {
     for (int i = 0; i < THUMB_CACHE_SIZE; i++) {
         if (s_thumb_cache[i].tex) {
-            vita2d_free_texture(s_thumb_cache[i].tex);
+            SDL_DestroyTexture(s_thumb_cache[i].tex);
             s_thumb_cache[i].tex = NULL;
         }
         s_thumb_cache[i].key[0] = '\0';
@@ -147,20 +497,27 @@ void ui_term(void) {
     emoji_colr_term();
     s_colr_emoji_ready = 0;
 #ifdef PV_HAS_FREETYPE
+    for (int i = 0; i < GLYPH_CACHE_SIZE; i++) {
+        if (s_glyph_cache[i].tex) {
+            SDL_DestroyTexture(s_glyph_cache[i].tex);
+            s_glyph_cache[i].tex = NULL;
+        }
+        s_glyph_cache[i].valid = 0;
+    }
+    s_last_face = NULL;
+    s_last_size = 0;
     if (s_ft_noto) { FT_Done_Face(s_ft_noto);    s_ft_noto = NULL; }
     if (s_ft_jp)   { FT_Done_Face(s_ft_jp);      s_ft_jp = NULL; }
     if (s_ft_lib)  { FT_Done_FreeType(s_ft_lib); s_ft_lib = NULL; }
 #endif
-    if (g_font_noto)         { vita2d_free_font(g_font_noto);            g_font_noto = NULL; }
-    if (g_font_jp)           { vita2d_free_font(g_font_jp);              g_font_jp = NULL; }
-    if (g_font_emoji)        { vita2d_free_font(g_font_emoji);           g_font_emoji = NULL; }
-    if (g_font_pvf_fallback) { vita2d_free_pvf(g_font_pvf_fallback);    g_font_pvf_fallback = NULL; }
-    if (g_tex_bg)            { vita2d_free_texture(g_tex_bg);            g_tex_bg = NULL; }
-    if (g_tex_bubble_glass)  { vita2d_free_texture(g_tex_bubble_glass);  g_tex_bubble_glass = NULL; }
-    vita2d_fini();
+    if (g_tex_bg)           { SDL_DestroyTexture(g_tex_bg);           g_tex_bg = NULL; }
+    if (g_tex_bubble_glass) { SDL_DestroyTexture(g_tex_bubble_glass); g_tex_bubble_glass = NULL; }
+    if (s_renderer)         { SDL_DestroyRenderer(s_renderer);        s_renderer = NULL; }
+    if (s_window)           { SDL_DestroyWindow(s_window);            s_window = NULL; }
+    SDL_Quit();
 }
 
-vita2d_texture *ui_get_cached_thumbnail(const char *key) {
+SDL_Texture *ui_get_cached_thumbnail(const char *key) {
     if (!key || key[0] == '\0') return NULL;
     for (int i = 0; i < THUMB_CACHE_SIZE; i++) {
         if (s_thumb_cache[i].key[0] != '\0' &&
@@ -187,7 +544,7 @@ static void ui_fetch_url_to_cache(const char *url) {
 
     ThumbCacheEntry *slot = &s_thumb_cache[s_thumb_next];
     if (slot->tex) {
-        vita2d_free_texture(slot->tex);
+        SDL_DestroyTexture(slot->tex);
         slot->tex = NULL;
     }
     snprintf(slot->key, sizeof(slot->key), "%s", url);
@@ -196,9 +553,9 @@ static void ui_fetch_url_to_cache(const char *url) {
 
     HttpResponse resp;
     if (http_get(url, &resp) == 0 && resp.data && resp.size > 0) {
-        slot->tex = vita2d_load_JPEG_buffer(resp.data, (unsigned long)resp.size);
+        slot->tex = load_jpeg_buffer((const unsigned char *)resp.data, resp.size);
         if (!slot->tex) {
-            slot->tex = vita2d_load_PNG_buffer(resp.data);
+            slot->tex = load_png_buffer((const unsigned char *)resp.data, resp.size);
         }
     }
     http_response_free(&resp);
@@ -230,11 +587,13 @@ void ui_fetch_one_visible_thumbnail(const VideoList *list, int offset, int visib
 
 void ui_draw_background(void) {
     if (g_tex_bg) {
-        vita2d_draw_texture(g_tex_bg, 0, 0);
+        pv_draw_texture(g_tex_bg, 0.0f, 0.0f);
     } else {
-        vita2d_draw_rectangle(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, COLOR_BRAND_NAVY);
+        pv_fill_rect(0.0f, 0.0f, SCREEN_WIDTH, SCREEN_HEIGHT, COLOR_BRAND_NAVY);
     }
 }
+
+/* --- UTF-8 & Multi-Font FreeType CPU Text Engine --- */
 
 static uint32_t utf8_next_codepoint(const char **p) {
     if (!p || !*p || !**p) return 0;
@@ -273,250 +632,250 @@ static uint32_t utf8_next_codepoint(const char **p) {
 
 static int is_full_emoji_unicode_codepoint(uint32_t cp) {
     /* 1. Primary Unicode Emoji Blocks & Supplements (SMP U+1F000..U+1FAFF) */
-    if (cp >= 0x1F300 && cp <= 0x1F5FF) return 1; /* Misc Symbols & Pictographs */
-    if (cp >= 0x1F600 && cp <= 0x1F64F) return 1; /* Emoticons / Smileys */
-    if (cp >= 0x1F680 && cp <= 0x1F6FF) return 1; /* Transport & Map Symbols */
-    if (cp >= 0x1F700 && cp <= 0x1F77F) return 1; /* Alchemical Symbols */
-    if (cp >= 0x1F780 && cp <= 0x1F7FF) return 1; /* Geometric Shapes Extended */
-    if (cp >= 0x1F800 && cp <= 0x1F8FF) return 1; /* Supplemental Arrows-C */
-    if (cp >= 0x1F900 && cp <= 0x1F9FF) return 1; /* Supplemental Symbols & Pictographs */
-    if (cp >= 0x1FA00 && cp <= 0x1FA6F) return 1; /* Chess Symbols */
-    if (cp >= 0x1FA70 && cp <= 0x1FAFF) return 1; /* Symbols & Pictographs Extended-A (Emoji 12.0..16.0) */
-    if (cp >= 0x1F000 && cp <= 0x1F02F) return 1; /* Mahjong Tiles */
-    if (cp >= 0x1F030 && cp <= 0x1F09F) return 1; /* Domino Tiles */
-    if (cp >= 0x1F0A0 && cp <= 0x1F0FF) return 1; /* Playing Cards */
-    if (cp >= 0x1F100 && cp <= 0x1F1FF) return 1; /* Enclosed Alphanumerics & Regional Indicators (U+1F1E6..U+1F1FF) */
-    if (cp >= 0x1F200 && cp <= 0x1F2FF) return 1; /* Enclosed Ideographic Supplement */
+    if (cp >= 0x1F300 && cp <= 0x1F5FF) return 1;
+    if (cp >= 0x1F600 && cp <= 0x1F64F) return 1;
+    if (cp >= 0x1F680 && cp <= 0x1F6FF) return 1;
+    if (cp >= 0x1F700 && cp <= 0x1F77F) return 1;
+    if (cp >= 0x1F780 && cp <= 0x1F7FF) return 1;
+    if (cp >= 0x1F800 && cp <= 0x1F8FF) return 1;
+    if (cp >= 0x1F900 && cp <= 0x1F9FF) return 1;
+    if (cp >= 0x1FA00 && cp <= 0x1FA6F) return 1;
+    if (cp >= 0x1FA70 && cp <= 0x1FAFF) return 1;
+    if (cp >= 0x1F000 && cp <= 0x1F02F) return 1;
+    if (cp >= 0x1F030 && cp <= 0x1F09F) return 1;
+    if (cp >= 0x1F0A0 && cp <= 0x1F0FF) return 1;
+    if (cp >= 0x1F100 && cp <= 0x1F1FF) return 1;
+    if (cp >= 0x1F200 && cp <= 0x1F2FF) return 1;
 
     /* 2. BMP Emoji & Symbol Blocks (U+2000..U+3300) */
-    if (cp >= 0x2600  && cp <= 0x26FF)  return 1; /* Misc Symbols (e.g. ☀️ ☔ ☕ ⚡ ⚽ ⚓ ⚠️ 🔴 🔵 ♠️ ♥️) */
-    if (cp >= 0x2700  && cp <= 0x27BF)  return 1; /* Dingbats (e.g. ✂️ ✈️ ✉️ ✏️ ✔️ ✖️ ❌ ❓ ❗ ❤️ ➡️) */
-    if (cp >= 0x2300  && cp <= 0x23FF)  return 1; /* Misc Technical (e.g. ⌚ ⌛ ⏩ ⏪ ⏰ ⏱️ ⏳ ⏸️ ⏹️) */
-    if (cp >= 0x2B00  && cp <= 0x2BFF)  return 1; /* Misc Symbols and Arrows (e.g. ⭐ ⭕ ⬛ ⬜ 🟥 🟦 🛑) */
-    if (cp >= 0x2190  && cp <= 0x21FF)  return 1; /* Arrows */
-    if (cp >= 0x2934  && cp <= 0x2935)  return 1; /* Curved Arrows */
+    if (cp >= 0x2600  && cp <= 0x26FF)  return 1;
+    if (cp >= 0x2700  && cp <= 0x27BF)  return 1;
+    if (cp >= 0x2300  && cp <= 0x23FF)  return 1;
+    if (cp >= 0x2B00  && cp <= 0x2BFF)  return 1;
+    if (cp >= 0x2190  && cp <= 0x21FF)  return 1;
+    if (cp >= 0x2934  && cp <= 0x2935)  return 1;
     if (cp >= 0x2B05  && cp <= 0x2B07)  return 1;
     if (cp >= 0x2B50  && cp <= 0x2B55)  return 1;
-    if (cp == 0x3297  || cp == 0x3299)  return 1; /* Circled Ideographs */
+    if (cp == 0x3297  || cp == 0x3299)  return 1;
     if (cp == 0x3030  || cp == 0x303D)  return 1;
-    if (cp == 0x00A9  || cp == 0x00AE)  return 1; /* Copyright © / Registered ® */
-    if (cp == 0x203C  || cp == 0x2049)  return 1; /* Double Exclamation / Interrobang */
-    if (cp == 0x2122  || cp == 0x2139)  return 1; /* Trademark / Info */
+    if (cp == 0x00A9  || cp == 0x00AE)  return 1;
+    if (cp == 0x203C  || cp == 0x2049)  return 1;
+    if (cp == 0x2122  || cp == 0x2139)  return 1;
     if (cp >= 0x21A9  && cp <= 0x21AA)  return 1;
     if (cp == 0x24C2)                   return 1;
     if (cp >= 0x25AA  && cp <= 0x25AB)  return 1;
     if (cp >= 0x25FB  && cp <= 0x25FE)  return 1;
 
     /* 3. Modifiers, Joiners & Tags */
-    if (cp >= 0x1F3FB && cp <= 0x1F3FF) return 1; /* Skin Tone Modifiers */
-    if (cp >= 0xFE00  && cp <= 0xFE0F)  return 1; /* Variation Selectors (VS1..VS16) */
-    if (cp == 0x200D)                   return 1; /* Zero Width Joiner (ZWJ) */
-    if (cp >= 0xE0000 && cp <= 0xE007F) return 1; /* Subdivision Tag Bytes */
+    if (cp >= 0x1F3FB && cp <= 0x1F3FF) return 1;
+    if (cp >= 0xFE00  && cp <= 0xFE0F)  return 1;
+    if (cp == 0x200D)                   return 1;
+    if (cp >= 0xE0000 && cp <= 0xE007F) return 1;
 
     return 0;
 }
 
 static int is_invisible_format_codepoint(uint32_t cp) {
-    if (cp >= 0xFE00 && cp <= 0xFE0F) return 1;   /* Variation Selectors (VS1..VS16) */
-    if (cp >= 0x200B && cp <= 0x200D) return 1;   /* ZWSP, ZWNJ, ZWJ */
-    if (cp == 0x20E3) return 1;                   /* Combining Enclosing Keycap */
-    if (cp >= 0xE0000 && cp <= 0xE007F) return 1; /* Tag bytes */
+    if (cp >= 0xFE00 && cp <= 0xFE0F) return 1;
+    if (cp >= 0x200B && cp <= 0x200D) return 1;
+    if (cp == 0x20E3) return 1;
+    if (cp >= 0xE0000 && cp <= 0xE007F) return 1;
     return 0;
 }
 
 #ifdef PV_HAS_FREETYPE
-static int font_has_glyph(FT_Face face, uint32_t cp) {
-    if (!face) return 1;
-    return FT_Get_Char_Index(face, (FT_ULong)cp) != 0;
-}
-#endif
+static FT_Face select_ft_face(uint32_t cp) {
+    if (is_invisible_format_codepoint(cp)) return NULL;
 
-static vita2d_font* select_font_for_codepoint(uint32_t cp) {
-    if (is_invisible_format_codepoint(cp)) {
+    int is_cjk = (cp >= 0x3040 && cp <= 0x309F) ||
+                 (cp >= 0x30A0 && cp <= 0x30FF) ||
+                 (cp >= 0x31F0 && cp <= 0x31FF) ||
+                 (cp >= 0x4E00 && cp <= 0x9FFF) ||
+                 (cp >= 0x3400 && cp <= 0x4DBF) ||
+                 (cp >= 0x3000 && cp <= 0x303F) ||
+                 (cp >= 0xFF00 && cp <= 0xFFEF);
+
+    if (is_cjk) {
+        if (s_ft_jp   && FT_Get_Char_Index(s_ft_jp,   (FT_ULong)cp) != 0) return s_ft_jp;
+        if (s_ft_noto && FT_Get_Char_Index(s_ft_noto, (FT_ULong)cp) != 0) return s_ft_noto;
         return NULL;
     }
 
-    int is_cjk = (cp >= 0x3040 && cp <= 0x309F) || /* Hiragana */
-                 (cp >= 0x30A0 && cp <= 0x30FF) || /* Katakana */
-                 (cp >= 0x31F0 && cp <= 0x31FF) || /* Katakana Phonetic Extensions */
-                 (cp >= 0x4E00 && cp <= 0x9FFF) || /* CJK Unified Ideographs (Kanji) */
-                 (cp >= 0x3400 && cp <= 0x4DBF) || /* CJK Extension A */
-                 (cp >= 0x3000 && cp <= 0x303F) || /* CJK Symbols & Punctuation */
-                 (cp >= 0xFF00 && cp <= 0xFFEF);   /* Halfwidth & Fullwidth Forms */
+    if (s_ft_noto && FT_Get_Char_Index(s_ft_noto, (FT_ULong)cp) != 0) return s_ft_noto;
+    if (s_ft_jp   && FT_Get_Char_Index(s_ft_jp,   (FT_ULong)cp) != 0) return s_ft_jp;
+    return NULL;
+}
 
-#ifdef PV_HAS_FREETYPE
-    if (is_cjk) {
-        if (g_font_jp   && font_has_glyph(s_ft_jp,   cp)) return g_font_jp;
-        if (g_font_noto && font_has_glyph(s_ft_noto, cp)) return g_font_noto;
+static void ft_ensure_size(FT_Face face, unsigned int size) {
+    if (s_last_face != face || s_last_size != size) {
+        FT_Set_Pixel_Sizes(face, 0, size);
+        s_last_face = face;
+        s_last_size = size;
+    }
+}
+
+static GlyphCacheEntry *get_cached_glyph(FT_Face face, uint32_t cp, unsigned int size) {
+    if (!face || size == 0) return NULL;
+
+    int empty_idx = -1;
+    int lru_idx = 0;
+    uint32_t min_tick = 0xFFFFFFFFu;
+    for (int i = 0; i < GLYPH_CACHE_SIZE; i++) {
+        GlyphCacheEntry *e = &s_glyph_cache[i];
+        if (e->valid && e->face == face && e->cp == cp && e->size == size) {
+            e->last_used = ++s_glyph_tick;
+            return e;
+        }
+        if (!e->valid) {
+            if (empty_idx < 0) empty_idx = i;
+            continue;
+        }
+        if (e->last_used < min_tick) {
+            min_tick = e->last_used;
+            lru_idx = i;
+        }
+    }
+
+    int slot_idx = (empty_idx >= 0) ? empty_idx : lru_idx;
+    GlyphCacheEntry *slot = &s_glyph_cache[slot_idx];
+    if (slot->tex) {
+        SDL_DestroyTexture(slot->tex);
+        slot->tex = NULL;
+    }
+    slot->valid = 0;
+
+    ft_ensure_size(face, size);
+    if (FT_Load_Char(face, (FT_ULong)cp, FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) != 0) {
         return NULL;
     }
 
-    if (g_font_noto && font_has_glyph(s_ft_noto, cp)) return g_font_noto;
-    if (g_font_jp   && font_has_glyph(s_ft_jp,   cp)) return g_font_jp;
-    return NULL;
-#else
-    if (is_cjk) {
-        if (g_font_jp) return g_font_jp;
+    FT_GlyphSlot g = face->glyph;
+    int w = (int)g->bitmap.width;
+    int h = (int)g->bitmap.rows;
+    slot->face = face;
+    slot->cp = cp;
+    slot->size = size;
+    slot->last_used = ++s_glyph_tick;
+    slot->width = w;
+    slot->height = h;
+    slot->bearing_x = g->bitmap_left;
+    slot->bearing_y = g->bitmap_top;
+    slot->advance_x = (float)g->advance.x / 64.0f;
+    slot->tex = NULL;
+
+    if (w > 0 && h > 0 && g->bitmap.buffer) {
+        uint8_t *rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
+        if (rgba) {
+            int pitch = g->bitmap.pitch;
+            for (int row = 0; row < h; row++) {
+                const uint8_t *src_row = (pitch >= 0)
+                    ? (g->bitmap.buffer + (size_t)row * (size_t)pitch)
+                    : (g->bitmap.buffer + (size_t)(h - 1 - row) * (size_t)(-pitch));
+                uint8_t *dst_row = rgba + (size_t)row * (size_t)w * 4u;
+                for (int col = 0; col < w; col++) {
+                    uint8_t alpha = 0;
+                    if (g->bitmap.pixel_mode == FT_PIXEL_MODE_MONO) {
+                        alpha = ((src_row[col >> 3] >> (7 - (col & 7))) & 1) ? 255 : 0;
+                    } else {
+                        alpha = src_row[col];
+                    }
+                    dst_row[col * 4 + 0] = 255;
+                    dst_row[col * 4 + 1] = 255;
+                    dst_row[col * 4 + 2] = 255;
+                    dst_row[col * 4 + 3] = alpha;
+                }
+            }
+            slot->tex = pv_create_texture_rgba(rgba, w, h, 1);
+            free(rgba);
+        }
     }
 
-    if (g_font_noto)  return g_font_noto;
-    if (g_font_jp)    return g_font_jp;
-
-    return NULL;
-#endif
+    slot->valid = 1;
+    return slot;
 }
+
+static float get_glyph_advance(FT_Face face, uint32_t cp, unsigned int size) {
+    if (!face || size == 0) return 0.0f;
+    for (int i = 0; i < GLYPH_CACHE_SIZE; i++) {
+        GlyphCacheEntry *e = &s_glyph_cache[i];
+        if (e->valid && e->face == face && e->cp == cp && e->size == size) {
+            return e->advance_x;
+        }
+    }
+    ft_ensure_size(face, size);
+    if (FT_Load_Char(face, (FT_ULong)cp, FT_LOAD_NO_BITMAP) != 0) {
+        return 0.0f;
+    }
+    return (float)face->glyph->advance.x / 64.0f;
+}
+#endif
 
 void ui_draw_text(float x, float y, unsigned int color, unsigned int size, const char *text) {
-    if (!text || text[0] == '\0') return;
+    if (!s_renderer || !text || text[0] == '\0' || size == 0) return;
 
-    /* Multi-font + COLRv1 color emoji rendering for Latin, Cyrillic, Greek, Japanese & Color Emojis */
     const char *p = text;
     float cur_x = x;
-    char chunk[512];
-    size_t chunk_len = 0;
-    vita2d_font *cur_font = NULL;
+    Uint8 r = (Uint8)(color & 0xFFu);
+    Uint8 g = (Uint8)((color >> 8) & 0xFFu);
+    Uint8 b = (Uint8)((color >> 16) & 0xFFu);
+    Uint8 a = (Uint8)((color >> 24) & 0xFFu);
 
     while (*p) {
-        const char *prev_p = p;
         uint32_t cp = utf8_next_codepoint(&p);
-        size_t bytes = (size_t)(p - prev_p);
-
         if (cp == 0xFFFD || is_invisible_format_codepoint(cp)) {
             continue;
         }
 
         if (s_colr_emoji_ready && is_full_emoji_unicode_codepoint(cp) && emoji_colr_has_codepoint(cp)) {
-            if (chunk_len > 0) {
-                chunk[chunk_len] = '\0';
-                if (cur_font) {
-                    vita2d_font_draw_text(cur_font, (int)cur_x, (int)y, color, size, chunk);
-                    cur_x += (float)vita2d_font_text_width(cur_font, size, chunk);
-                } else if (g_font_pvf_fallback) {
-                    float pvf_scale = (float)size / 20.0f;
-                    vita2d_pvf_draw_text(g_font_pvf_fallback, cur_x, y, color, pvf_scale, chunk);
-                    cur_x += (float)vita2d_pvf_text_width(g_font_pvf_fallback, pvf_scale, chunk);
-                }
-                chunk_len = 0;
-            }
-            cur_font = NULL;
             emoji_colr_draw(cp, cur_x, y, size, color);
             cur_x += emoji_colr_advance(size);
             continue;
         }
 
-        vita2d_font *target_font = select_font_for_codepoint(cp);
-        if (target_font == NULL && (g_font_noto || g_font_jp || s_colr_emoji_ready)) {
-            continue;
+#ifdef PV_HAS_FREETYPE
+        FT_Face face = select_ft_face(cp);
+        if (!face) continue;
+        GlyphCacheEntry *ge = get_cached_glyph(face, cp, size);
+        if (!ge) continue;
+        if (ge->tex) {
+            SDL_SetTextureColorMod(ge->tex, r, g, b);
+            SDL_SetTextureAlphaMod(ge->tex, a);
+            SDL_Rect dst;
+            dst.x = (int)lroundf(cur_x + (float)ge->bearing_x);
+            dst.y = (int)lroundf(y - (float)ge->bearing_y);
+            dst.w = ge->width;
+            dst.h = ge->height;
+            SDL_RenderCopy(s_renderer, ge->tex, NULL, &dst);
         }
-
-        if (cur_font == NULL && target_font != NULL) {
-            cur_font = target_font;
-        }
-
-        if (target_font != cur_font || chunk_len + bytes >= sizeof(chunk) - 1) {
-            if (chunk_len > 0) {
-                chunk[chunk_len] = '\0';
-                if (cur_font) {
-                    vita2d_font_draw_text(cur_font, (int)cur_x, (int)y, color, size, chunk);
-                    cur_x += (float)vita2d_font_text_width(cur_font, size, chunk);
-                } else if (g_font_pvf_fallback) {
-                    float pvf_scale = (float)size / 20.0f;
-                    vita2d_pvf_draw_text(g_font_pvf_fallback, cur_x, y, color, pvf_scale, chunk);
-                    cur_x += (float)vita2d_pvf_text_width(g_font_pvf_fallback, pvf_scale, chunk);
-                }
-                chunk_len = 0;
-            }
-            cur_font = target_font;
-        }
-
-        if (target_font != NULL && bytes > 0 && chunk_len + bytes < sizeof(chunk)) {
-            memcpy(chunk + chunk_len, prev_p, bytes);
-            chunk_len += bytes;
-        }
-    }
-
-    if (chunk_len > 0) {
-        chunk[chunk_len] = '\0';
-        if (cur_font) {
-            vita2d_font_draw_text(cur_font, (int)cur_x, (int)y, color, size, chunk);
-        } else if (g_font_pvf_fallback) {
-            float pvf_scale = (float)size / 20.0f;
-            vita2d_pvf_draw_text(g_font_pvf_fallback, cur_x, y, color, pvf_scale, chunk);
-        }
+        cur_x += ge->advance_x;
+#else
+        (void)r; (void)g; (void)b; (void)a;
+#endif
     }
 }
 
 int ui_get_text_width(unsigned int size, const char *text) {
-    if (!text || text[0] == '\0') return 0;
+    if (!text || text[0] == '\0' || size == 0) return 0;
 
     const char *p = text;
     float total_w = 0.0f;
-    char chunk[512];
-    size_t chunk_len = 0;
-    vita2d_font *cur_font = NULL;
 
     while (*p) {
-        const char *prev_p = p;
         uint32_t cp = utf8_next_codepoint(&p);
-        size_t bytes = (size_t)(p - prev_p);
-
         if (cp == 0xFFFD || is_invisible_format_codepoint(cp)) {
             continue;
         }
 
         if (s_colr_emoji_ready && is_full_emoji_unicode_codepoint(cp) && emoji_colr_has_codepoint(cp)) {
-            if (chunk_len > 0) {
-                chunk[chunk_len] = '\0';
-                if (cur_font) {
-                    total_w += (float)vita2d_font_text_width(cur_font, size, chunk);
-                } else if (g_font_pvf_fallback) {
-                    float pvf_scale = (float)size / 20.0f;
-                    total_w += (float)vita2d_pvf_text_width(g_font_pvf_fallback, pvf_scale, chunk);
-                }
-                chunk_len = 0;
-            }
-            cur_font = NULL;
             total_w += emoji_colr_advance(size);
             continue;
         }
 
-        vita2d_font *target_font = select_font_for_codepoint(cp);
-        if (target_font == NULL && (g_font_noto || g_font_jp || s_colr_emoji_ready)) {
-            continue;
-        }
-
-        if (cur_font == NULL && target_font != NULL) {
-            cur_font = target_font;
-        }
-
-        if (target_font != cur_font || chunk_len + bytes >= sizeof(chunk) - 1) {
-            if (chunk_len > 0) {
-                chunk[chunk_len] = '\0';
-                if (cur_font) {
-                    total_w += (float)vita2d_font_text_width(cur_font, size, chunk);
-                } else if (g_font_pvf_fallback) {
-                    float pvf_scale = (float)size / 20.0f;
-                    total_w += (float)vita2d_pvf_text_width(g_font_pvf_fallback, pvf_scale, chunk);
-                }
-                chunk_len = 0;
-            }
-            cur_font = target_font;
-        }
-
-        if (target_font != NULL && bytes > 0 && chunk_len + bytes < sizeof(chunk)) {
-            memcpy(chunk + chunk_len, prev_p, bytes);
-            chunk_len += bytes;
-        }
-    }
-
-    if (chunk_len > 0) {
-        chunk[chunk_len] = '\0';
-        if (cur_font) {
-            total_w += (float)vita2d_font_text_width(cur_font, size, chunk);
-        } else if (g_font_pvf_fallback) {
-            float pvf_scale = (float)size / 20.0f;
-            total_w += (float)vita2d_pvf_text_width(g_font_pvf_fallback, pvf_scale, chunk);
-        }
+#ifdef PV_HAS_FREETYPE
+        FT_Face face = select_ft_face(cp);
+        if (!face) continue;
+        total_w += get_glyph_advance(face, cp, size);
+#endif
     }
 
     return (int)ceilf(total_w);
@@ -525,12 +884,14 @@ int ui_get_text_width(unsigned int size, const char *text) {
 void ui_draw_text_centered(float center_x, float y, unsigned int color, unsigned int size, const char *text) {
     if (!text) return;
     int w = ui_get_text_width(size, text);
-    ui_draw_text(center_x - (w / 2.0f), y, color, size, text);
+    ui_draw_text(center_x - ((float)w * 0.5f), y, color, size, text);
 }
 
+/* --- UI Views & Widgets --- */
+
 void ui_draw_status_bar(const char *title) {
-    vita2d_draw_rectangle(0, 0, SCREEN_WIDTH, 32, RGBA8(8, 14, 24, 235));
-    vita2d_draw_line(0, 32, SCREEN_WIDTH, 32, RGBA8(35, 55, 90, 255));
+    pv_fill_rect(0, 0, SCREEN_WIDTH, 32, RGBA8(8, 14, 24, 235));
+    pv_draw_line(0, 32, SCREEN_WIDTH, 32, RGBA8(35, 55, 90, 255));
 
     ui_draw_text(16, 22, COLOR_BRAND_CYAN, 16, "PocketVideo (yt.chocolatemoo53.com)");
 
@@ -539,9 +900,9 @@ void ui_draw_status_bar(const char *title) {
     }
 
     ui_draw_text(850, 22, COLOR_TEXT_LIGHT, 16, "100%");
-    vita2d_draw_rectangle(905, 10, 24, 12, RGBA8(255, 255, 255, 180));
-    vita2d_draw_rectangle(907, 12, 20, 8, RGBA8(46, 204, 113, 255));
-    vita2d_draw_rectangle(929, 13, 3, 6, RGBA8(255, 255, 255, 180));
+    pv_fill_rect(905, 10, 24, 12, RGBA8(255, 255, 255, 180));
+    pv_fill_rect(907, 12, 20, 8, RGBA8(46, 204, 113, 255));
+    pv_fill_rect(929, 13, 3, 6, RGBA8(255, 255, 255, 180));
 }
 
 void ui_draw_bubble(float cx, float cy, float radius, const char *title,
@@ -552,21 +913,23 @@ void ui_draw_bubble(float cx, float cy, float radius, const char *title,
         cy += 2.0f;
     }
 
-    vita2d_draw_fill_circle(cx + 3, cy + 6, r + 2, COLOR_BUBBLE_SHADOW);
+    pv_fill_circle(cx + 3, cy + 6, r + 2, COLOR_BUBBLE_SHADOW);
 
     if (is_selected) {
-        vita2d_draw_fill_circle(cx, cy, r + 7.0f, COLOR_HIGHLIGHT_AMBER);
-        vita2d_draw_fill_circle(cx, cy, r + 1.0f, RGBA8(10, 18, 36, 255));
+        pv_fill_circle(cx, cy, r + 7.0f, COLOR_HIGHLIGHT_AMBER);
+        pv_fill_circle(cx, cy, r + 1.0f, RGBA8(10, 18, 36, 255));
     }
 
-    vita2d_draw_fill_circle(cx, cy, r, base_col);
+    pv_fill_circle(cx, cy, r, base_col);
 
     if (g_tex_bubble_glass) {
-        float gw = (float)vita2d_texture_get_width(g_tex_bubble_glass);
-        float scale = (r * 2.0f) / gw;
-        vita2d_draw_texture_scale(g_tex_bubble_glass, cx - r, cy - r, scale, scale);
+        int gw = 0, gh = 0;
+        if (SDL_QueryTexture(g_tex_bubble_glass, NULL, NULL, &gw, &gh) == 0 && gw > 0) {
+            float scale = (r * 2.0f) / (float)gw;
+            pv_draw_texture_scale(g_tex_bubble_glass, cx - r, cy - r, scale, scale);
+        }
     } else {
-        vita2d_draw_fill_circle(cx - (r * 0.22f), cy - (r * 0.25f), r * 0.42f, COLOR_GLASS_SHEEN);
+        pv_fill_circle(cx - (r * 0.22f), cy - (r * 0.25f), r * 0.42f, COLOR_GLASS_SHEEN);
     }
 
     if (title) {
@@ -575,15 +938,12 @@ void ui_draw_bubble(float cx, float cy, float radius, const char *title,
 }
 
 void ui_draw_search_bar(const char *query, int is_search_mode, int search_type) {
-    vita2d_draw_rectangle(20, 38, 700, 34, RGBA8(8, 15, 28, 240));
-    vita2d_draw_line(20, 38, 720, 38, RGBA8(0, 174, 239, 190));
-    vita2d_draw_line(20, 72, 720, 72, RGBA8(0, 174, 239, 190));
-    vita2d_draw_line(20, 38, 20, 72, RGBA8(0, 174, 239, 190));
-    vita2d_draw_line(720, 38, 720, 72, RGBA8(0, 174, 239, 190));
+    pv_fill_rect(20, 38, 700, 34, RGBA8(8, 15, 28, 240));
+    pv_draw_rect_border(20, 38, 700, 34, RGBA8(0, 174, 239, 190));
 
-    vita2d_draw_fill_circle(37, 53, 6.0f, COLOR_BRAND_CYAN);
-    vita2d_draw_fill_circle(37, 53, 3.5f, RGBA8(8, 15, 28, 255));
-    vita2d_draw_line(41, 57, 46, 62, COLOR_BRAND_CYAN);
+    pv_fill_circle(37, 53, 6.0f, COLOR_BRAND_CYAN);
+    pv_fill_circle(37, 53, 3.5f, RGBA8(8, 15, 28, 255));
+    pv_draw_line(41, 57, 46, 62, COLOR_BRAND_CYAN);
 
     if (query && query[0] != '\0') {
         char display_q[72];
@@ -631,13 +991,10 @@ void ui_draw_video_card(float x, float y, float w, float h, const VideoItem *ite
     if (item->is_channel) {
         /* CHANNEL SEARCH RESULT CARD */
         unsigned int bg_col = is_focused ? RGBA8(38, 22, 54, 240) : RGBA8(18, 12, 28, 210);
-        vita2d_draw_rectangle(x, y, w, h, bg_col);
+        pv_fill_rect(x, y, w, h, bg_col);
 
         unsigned int border_col = is_focused ? COLOR_HIGHLIGHT_AMBER : RGBA8(85, 45, 115, 180);
-        vita2d_draw_line(x, y, x + w, y, border_col);
-        vita2d_draw_line(x, y + h, x + w, y + h, border_col);
-        vita2d_draw_line(x, y, x, y + h, border_col);
-        vita2d_draw_line(x + w, y, x + w, y + h, border_col);
+        pv_draw_rect_border(x, y, w, h, border_col);
 
         /* Direct streamed channel squared avatar icon */
         float icon_x = x + 12.0f;
@@ -645,16 +1002,15 @@ void ui_draw_video_card(float x, float y, float w, float h, const VideoItem *ite
         float icon_w = 60.0f;
         float icon_h = 60.0f;
 
-        vita2d_draw_rectangle(icon_x - 2.0f, icon_y - 2.0f, icon_w + 4.0f, icon_h + 4.0f, COLOR_BRAND_CYAN);
-        vita2d_draw_rectangle(icon_x, icon_y, icon_w, icon_h, RGBA8(8, 14, 28, 255));
+        pv_fill_rect(icon_x - 2.0f, icon_y - 2.0f, icon_w + 4.0f, icon_h + 4.0f, COLOR_BRAND_CYAN);
+        pv_fill_rect(icon_x, icon_y, icon_w, icon_h, RGBA8(8, 14, 28, 255));
 
         const char *thumb_key = (item->thumbnail_url[0] != '\0') ? item->thumbnail_url : item->id;
-        vita2d_texture *avatar = ui_get_cached_thumbnail(thumb_key);
+        SDL_Texture *avatar = ui_get_cached_thumbnail(thumb_key);
         if (avatar) {
-            float tw = (float)vita2d_texture_get_width(avatar);
-            float th = (float)vita2d_texture_get_height(avatar);
-            if (tw > 0.0f && th > 0.0f) {
-                vita2d_draw_texture_scale(avatar, icon_x, icon_y, icon_w / tw, icon_h / th);
+            int tw = 0, th = 0;
+            if (SDL_QueryTexture(avatar, NULL, NULL, &tw, &th) == 0 && tw > 0 && th > 0) {
+                pv_draw_texture_scale(avatar, icon_x, icon_y, icon_w / (float)tw, icon_h / (float)th);
             }
         }
 
@@ -701,34 +1057,30 @@ void ui_draw_video_card(float x, float y, float w, float h, const VideoItem *ite
 
     /* STANDARD VIDEO CARD */
     unsigned int bg_col = is_focused ? RGBA8(22, 42, 74, 240) : RGBA8(14, 22, 38, 210);
-    vita2d_draw_rectangle(x, y, w, h, bg_col);
+    pv_fill_rect(x, y, w, h, bg_col);
 
     unsigned int border_col = is_focused ? COLOR_BRAND_CYAN : RGBA8(35, 55, 85, 180);
-    vita2d_draw_line(x, y, x + w, y, border_col);
-    vita2d_draw_line(x, y + h, x + w, y + h, border_col);
-    vita2d_draw_line(x, y, x, y + h, border_col);
-    vita2d_draw_line(x + w, y, x + w, y + h, border_col);
+    pv_draw_rect_border(x, y, w, h, border_col);
 
     float thumb_x = x + 8.0f;
     float thumb_y = y + 6.0f;
     float thumb_w = 114.0f;
     float thumb_h = 64.0f;
-    vita2d_draw_rectangle(thumb_x, thumb_y, thumb_w, thumb_h, RGBA8(4, 8, 14, 255));
+    pv_fill_rect(thumb_x, thumb_y, thumb_w, thumb_h, RGBA8(4, 8, 14, 255));
 
     const char *key = (item->thumbnail_url[0] != '\0') ? item->thumbnail_url : item->id;
-    vita2d_texture *thumb = ui_get_cached_thumbnail(key);
+    SDL_Texture *thumb = ui_get_cached_thumbnail(key);
     if (thumb) {
-        float tw = (float)vita2d_texture_get_width(thumb);
-        float th = (float)vita2d_texture_get_height(thumb);
-        if (tw > 0.0f && th > 0.0f) {
-            vita2d_draw_texture_scale(thumb, thumb_x, thumb_y, thumb_w / tw, thumb_h / th);
+        int tw = 0, th = 0;
+        if (SDL_QueryTexture(thumb, NULL, NULL, &tw, &th) == 0 && tw > 0 && th > 0) {
+            pv_draw_texture_scale(thumb, thumb_x, thumb_y, thumb_w / (float)tw, thumb_h / (float)th);
         }
     }
 
     char dur[16];
     format_duration(item->length_seconds, dur, sizeof(dur));
     unsigned int badge_col = (item->length_seconds <= 0) ? RGBA8(200, 30, 45, 235) : RGBA8(0, 0, 0, 225);
-    vita2d_draw_rectangle(thumb_x + thumb_w - 46.0f, thumb_y + thumb_h - 16.0f, 46.0f, 16.0f, badge_col);
+    pv_fill_rect(thumb_x + thumb_w - 46.0f, thumb_y + thumb_h - 16.0f, 46.0f, 16.0f, badge_col);
     ui_draw_text_centered(thumb_x + thumb_w - 23.0f, thumb_y + thumb_h - 3.0f, COLOR_TEXT_LIGHT, 11, dur);
 
     char truncated_title[58];
@@ -767,34 +1119,32 @@ void ui_draw_video_card(float x, float y, float w, float h, const VideoItem *ite
                     "Channel", COLOR_TEXT_LIGHT, 13);
 }
 
-void ui_draw_player_screen(const VideoItem *item, vita2d_texture *video_tex,
-                           vita2d_texture *fallback_thumb, float hud_alpha,
+void ui_draw_player_screen(const VideoItem *item, SDL_Texture *video_tex,
+                           SDL_Texture *fallback_thumb, float hud_alpha,
                            int is_paused, uint64_t cur_ms, uint64_t total_ms,
                            int desc_open, int desc_scroll, const char *player_status) {
-    vita2d_draw_rectangle(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, RGBA8(0, 0, 0, 255));
+    pv_fill_rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, RGBA8(0, 0, 0, 255));
 
     if (video_tex) {
-        float vw = (float)vita2d_texture_get_width(video_tex);
-        float vh = (float)vita2d_texture_get_height(video_tex);
-        if (vw > 0.0f && vh > 0.0f) {
-            float sx = (float)SCREEN_WIDTH / vw;
-            float sy = (float)SCREEN_HEIGHT / vh;
+        int vw = 0, vh = 0;
+        if (SDL_QueryTexture(video_tex, NULL, NULL, &vw, &vh) == 0 && vw > 0 && vh > 0) {
+            float sx = (float)SCREEN_WIDTH / (float)vw;
+            float sy = (float)SCREEN_HEIGHT / (float)vh;
             float scale = (sx < sy) ? sx : sy;
-            float dx = ((float)SCREEN_WIDTH - (vw * scale)) * 0.5f;
-            float dy = ((float)SCREEN_HEIGHT - (vh * scale)) * 0.5f;
-            vita2d_draw_texture_scale(video_tex, dx, dy, scale, scale);
+            float dx = ((float)SCREEN_WIDTH - ((float)vw * scale)) * 0.5f;
+            float dy = ((float)SCREEN_HEIGHT - ((float)vh * scale)) * 0.5f;
+            pv_draw_texture_scale(video_tex, dx, dy, scale, scale);
         }
     } else if (fallback_thumb) {
-        float tw = (float)vita2d_texture_get_width(fallback_thumb);
-        float th = (float)vita2d_texture_get_height(fallback_thumb);
-        if (tw > 0.0f && th > 0.0f) {
-            float sx = (float)SCREEN_WIDTH / tw;
-            float sy = (float)SCREEN_HEIGHT / th;
+        int tw = 0, th = 0;
+        if (SDL_QueryTexture(fallback_thumb, NULL, NULL, &tw, &th) == 0 && tw > 0 && th > 0) {
+            float sx = (float)SCREEN_WIDTH / (float)tw;
+            float sy = (float)SCREEN_HEIGHT / (float)th;
             float scale = (sx < sy) ? sx : sy;
-            float dx = ((float)SCREEN_WIDTH - (tw * scale)) * 0.5f;
-            float dy = ((float)SCREEN_HEIGHT - (th * scale)) * 0.5f;
-            vita2d_draw_texture_scale(fallback_thumb, dx, dy, scale, scale);
-            vita2d_draw_rectangle(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, RGBA8(6, 12, 24, 135));
+            float dx = ((float)SCREEN_WIDTH - ((float)tw * scale)) * 0.5f;
+            float dy = ((float)SCREEN_HEIGHT - ((float)th * scale)) * 0.5f;
+            pv_draw_texture_scale(fallback_thumb, dx, dy, scale, scale);
+            pv_fill_rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, RGBA8(6, 12, 24, 135));
         }
     }
 
@@ -812,8 +1162,8 @@ void ui_draw_player_screen(const VideoItem *item, vita2d_texture *video_tex,
         uint8_t a = (uint8_t)(hud_alpha * 255.0f);
         uint8_t bar_a = (uint8_t)(hud_alpha * 218.0f);
 
-        vita2d_draw_rectangle(0, 0, SCREEN_WIDTH, 58, RGBA8(8, 14, 26, bar_a));
-        vita2d_draw_line(0, 58, SCREEN_WIDTH, 58, RGBA8(0, 174, 239, (uint8_t)(hud_alpha * 160.0f)));
+        pv_fill_rect(0, 0, SCREEN_WIDTH, 58, RGBA8(8, 14, 26, bar_a));
+        pv_draw_line(0, 58, SCREEN_WIDTH, 58, RGBA8(0, 174, 239, (uint8_t)(hud_alpha * 160.0f)));
 
         char title_buf[72];
         size_t tlen = strlen(item->title);
@@ -836,13 +1186,13 @@ void ui_draw_player_screen(const VideoItem *item, vita2d_texture *video_tex,
         }
         ui_draw_text(20, 48, RGBA8(0, 174, 239, a), 13, sub_buf);
 
-        vita2d_draw_rectangle(0, 444, SCREEN_WIDTH, 100, RGBA8(8, 14, 26, bar_a));
-        vita2d_draw_line(0, 444, SCREEN_WIDTH, 444, RGBA8(40, 68, 110, (uint8_t)(hud_alpha * 200.0f)));
+        pv_fill_rect(0, 444, SCREEN_WIDTH, 100, RGBA8(8, 14, 26, bar_a));
+        pv_draw_line(0, 444, SCREEN_WIDTH, 444, RGBA8(40, 68, 110, (uint8_t)(hud_alpha * 200.0f)));
 
         float bar_x = 24.0f;
         float bar_y = 458.0f;
         float bar_w = 912.0f;
-        vita2d_draw_rectangle(bar_x, bar_y, bar_w, 6.0f, RGBA8(45, 65, 100, a));
+        pv_fill_rect(bar_x, bar_y, bar_w, 6.0f, RGBA8(45, 65, 100, a));
 
         uint64_t effective_total = total_ms;
         if (effective_total == 0 && item->length_seconds > 0) {
@@ -855,8 +1205,8 @@ void ui_draw_player_screen(const VideoItem *item, vita2d_texture *video_tex,
             if (ratio > 1.0f) ratio = 1.0f;
         }
         float fill_w = bar_w * ratio;
-        vita2d_draw_rectangle(bar_x, bar_y, fill_w, 6.0f, RGBA8(0, 174, 239, a));
-        vita2d_draw_fill_circle(bar_x + fill_w, bar_y + 3.0f, 6.5f, RGBA8(255, 175, 20, a));
+        pv_fill_rect(bar_x, bar_y, fill_w, 6.0f, RGBA8(0, 174, 239, a));
+        pv_fill_circle(bar_x + fill_w, bar_y + 3.0f, 6.5f, RGBA8(255, 175, 20, a));
 
         char cur_str[16], tot_str[16], time_label[64];
         format_duration((int)(cur_ms / 1000ULL), cur_str, sizeof(cur_str));
@@ -900,23 +1250,23 @@ void ui_draw_player_screen(const VideoItem *item, vita2d_texture *video_tex,
 void ui_draw_description_modal(const VideoItem *item, int scroll_line) {
     if (!item) return;
 
-    vita2d_draw_rectangle(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, RGBA8(0, 0, 0, 185));
+    pv_fill_rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, RGBA8(0, 0, 0, 185));
 
     float mx = 90.0f;
     float my = 54.0f;
     float mw = 780.0f;
     float mh = 436.0f;
 
-    vita2d_draw_rectangle(mx + 6, my + 8, mw, mh, RGBA8(0, 0, 0, 140));
-    vita2d_draw_rectangle(mx, my, mw, mh, RGBA8(12, 20, 36, 248));
+    pv_fill_rect(mx + 6, my + 8, mw, mh, RGBA8(0, 0, 0, 140));
+    pv_fill_rect(mx, my, mw, mh, RGBA8(12, 20, 36, 248));
 
-    vita2d_draw_rectangle(mx, my, mw, 3, COLOR_BRAND_CYAN);
-    vita2d_draw_line(mx, my, mx, my + mh, RGBA8(40, 65, 105, 255));
-    vita2d_draw_line(mx + mw, my, mx + mw, my + mh, RGBA8(40, 65, 105, 255));
-    vita2d_draw_line(mx, my + mh, mx + mw, my + mh, RGBA8(40, 65, 105, 255));
+    pv_fill_rect(mx, my, mw, 3, COLOR_BRAND_CYAN);
+    pv_draw_line(mx, my, mx, my + mh, RGBA8(40, 65, 105, 255));
+    pv_draw_line(mx + mw, my, mx + mw, my + mh, RGBA8(40, 65, 105, 255));
+    pv_draw_line(mx, my + mh, mx + mw, my + mh, RGBA8(40, 65, 105, 255));
 
     ui_draw_text(mx + 24, my + 34, COLOR_BRAND_CYAN, 20, "Video Description & Metadata [SQ]");
-    vita2d_draw_line(mx + 24, my + 46, mx + mw - 24, my + 46, RGBA8(30, 50, 80, 255));
+    pv_draw_line(mx + 24, my + 46, mx + mw - 24, my + 46, RGBA8(30, 50, 80, 255));
 
     char truncated_title[74];
     size_t tlen = strlen(item->title);
@@ -935,7 +1285,7 @@ void ui_draw_description_modal(const VideoItem *item, int scroll_line) {
              item->author, views_buf, item->published_text[0] ? item->published_text : "N/A");
     ui_draw_text(mx + 24, my + 104, COLOR_HIGHLIGHT_AMBER, 14, meta);
 
-    vita2d_draw_rectangle(mx + 24, my + 120, mw - 48, 254, RGBA8(6, 10, 18, 245));
+    pv_fill_rect(mx + 24, my + 120, mw - 48, 254, RGBA8(6, 10, 18, 245));
 
     const char *desc = (strlen(item->description) > 0) ? item->description : "No description provided.";
     int len = (int)strlen(desc);
@@ -962,7 +1312,7 @@ void ui_draw_description_modal(const VideoItem *item, int scroll_line) {
         if (space_pos > 0) take = space_pos;
 
         if (line_idx >= scroll_line && drawn < max_visible) {
-            memcpy(line_buf, desc + start, take);
+            memcpy(line_buf, desc + start, (size_t)take);
             line_buf[take] = '\0';
             ui_draw_text(mx + 36, my + 144 + (drawn * 23), COLOR_TEXT_LIGHT, 14, line_buf);
             drawn++;
@@ -978,23 +1328,23 @@ void ui_draw_description_modal(const VideoItem *item, int scroll_line) {
 }
 
 void ui_draw_comments_modal(const CommentList *comments, int scroll_line) {
-    vita2d_draw_rectangle(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, RGBA8(0, 0, 0, 185));
+    pv_fill_rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, RGBA8(0, 0, 0, 185));
 
     float mx = 80.0f;
     float my = 40.0f;
     float mw = 800.0f;
     float mh = 464.0f;
 
-    vita2d_draw_rectangle(mx + 6, my + 8, mw, mh, RGBA8(0, 0, 0, 140));
-    vita2d_draw_rectangle(mx, my, mw, mh, RGBA8(12, 20, 36, 248));
+    pv_fill_rect(mx + 6, my + 8, mw, mh, RGBA8(0, 0, 0, 140));
+    pv_fill_rect(mx, my, mw, mh, RGBA8(12, 20, 36, 248));
 
-    vita2d_draw_rectangle(mx, my, mw, 3, COLOR_BRAND_CYAN);
-    vita2d_draw_line(mx, my, mx, my + mh, RGBA8(40, 65, 105, 255));
-    vita2d_draw_line(mx + mw, my, mx + mw, my + mh, RGBA8(40, 65, 105, 255));
-    vita2d_draw_line(mx, my + mh, mx + mw, my + mh, RGBA8(40, 65, 105, 255));
+    pv_fill_rect(mx, my, mw, 3, COLOR_BRAND_CYAN);
+    pv_draw_line(mx, my, mx, my + mh, RGBA8(40, 65, 105, 255));
+    pv_draw_line(mx + mw, my, mx + mw, my + mh, RGBA8(40, 65, 105, 255));
+    pv_draw_line(mx, my + mh, mx + mw, my + mh, RGBA8(40, 65, 105, 255));
 
     ui_draw_text(mx + 24, my + 32, COLOR_BRAND_CYAN, 20, "Video Comments (\xCE\x94 TRIANGLE)");
-    vita2d_draw_line(mx + 24, my + 44, mx + mw - 24, my + 44, RGBA8(30, 50, 80, 255));
+    pv_draw_line(mx + 24, my + 44, mx + mw - 24, my + 44, RGBA8(30, 50, 80, 255));
 
     if (!comments || comments->count <= 0) {
         ui_draw_text_centered(mx + (mw * 0.5f), my + 200.0f, COLOR_TEXT_DIM, 16,
@@ -1010,10 +1360,9 @@ void ui_draw_comments_modal(const CommentList *comments, int scroll_line) {
             const CommentItem *c = &comments->items[idx];
             float cy = my + 54.0f + (i * 92.0f);
 
-            vita2d_draw_rectangle(mx + 24, cy, mw - 48, 84, RGBA8(6, 12, 22, 240));
-            vita2d_draw_line(mx + 24, cy, mx + mw - 24, cy, RGBA8(35, 55, 85, 180));
+            pv_fill_rect(mx + 24, cy, mw - 48, 84, RGBA8(6, 12, 22, 240));
+            pv_draw_line(mx + 24, cy, mx + mw - 24, cy, RGBA8(35, 55, 85, 180));
 
-            /* Author & Time */
             char header[256];
             if (c->published_text[0] != '\0') {
                 snprintf(header, sizeof(header), "%s  *  %s  *  Likes: %ld",
@@ -1024,7 +1373,6 @@ void ui_draw_comments_modal(const CommentList *comments, int scroll_line) {
             }
             ui_draw_text(mx + 36, cy + 22, COLOR_HIGHLIGHT_AMBER, 14, header);
 
-            /* Comment Content Snippet */
             char content_snip[180];
             size_t clen = strlen(c->content);
             if (clen <= 110) {
@@ -1045,23 +1393,23 @@ void ui_draw_comments_modal(const CommentList *comments, int scroll_line) {
 void ui_draw_channel_description_modal(const ChannelInfo *channel, int scroll_line) {
     if (!channel) return;
 
-    vita2d_draw_rectangle(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, RGBA8(0, 0, 0, 185));
+    pv_fill_rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, RGBA8(0, 0, 0, 185));
 
     float mx = 90.0f;
     float my = 54.0f;
     float mw = 780.0f;
     float mh = 436.0f;
 
-    vita2d_draw_rectangle(mx + 6, my + 8, mw, mh, RGBA8(0, 0, 0, 140));
-    vita2d_draw_rectangle(mx, my, mw, mh, RGBA8(12, 20, 36, 248));
+    pv_fill_rect(mx + 6, my + 8, mw, mh, RGBA8(0, 0, 0, 140));
+    pv_fill_rect(mx, my, mw, mh, RGBA8(12, 20, 36, 248));
 
-    vita2d_draw_rectangle(mx, my, mw, 3, COLOR_HIGHLIGHT_AMBER);
-    vita2d_draw_line(mx, my, mx, my + mh, RGBA8(40, 65, 105, 255));
-    vita2d_draw_line(mx + mw, my, mx + mw, my + mh, RGBA8(40, 65, 105, 255));
-    vita2d_draw_line(mx, my + mh, mx + mw, my + mh, RGBA8(40, 65, 105, 255));
+    pv_fill_rect(mx, my, mw, 3, COLOR_HIGHLIGHT_AMBER);
+    pv_draw_line(mx, my, mx, my + mh, RGBA8(40, 65, 105, 255));
+    pv_draw_line(mx + mw, my, mx + mw, my + mh, RGBA8(40, 65, 105, 255));
+    pv_draw_line(mx, my + mh, mx + mw, my + mh, RGBA8(40, 65, 105, 255));
 
     ui_draw_text(mx + 24, my + 34, COLOR_HIGHLIGHT_AMBER, 20, "Channel Bio & Full Description [SQ]");
-    vita2d_draw_line(mx + 24, my + 46, mx + mw - 24, my + 46, RGBA8(30, 50, 80, 255));
+    pv_draw_line(mx + 24, my + 46, mx + mw - 24, my + 46, RGBA8(30, 50, 80, 255));
 
     ui_draw_text(mx + 24, my + 76, COLOR_TEXT_LIGHT, 18, channel->author[0] ? channel->author : "Channel Info");
 
@@ -1071,7 +1419,7 @@ void ui_draw_channel_description_modal(const ChannelInfo *channel, int scroll_li
     snprintf(meta, sizeof(meta), "Subscribers: %s   |   ID: %s", sub_str, channel->author_id);
     ui_draw_text(mx + 24, my + 104, COLOR_BRAND_CYAN, 14, meta);
 
-    vita2d_draw_rectangle(mx + 24, my + 120, mw - 48, 254, RGBA8(6, 10, 18, 245));
+    pv_fill_rect(mx + 24, my + 120, mw - 48, 254, RGBA8(6, 10, 18, 245));
 
     const char *desc = (strlen(channel->description) > 0) ? channel->description : "No description provided for this channel.";
     int len = (int)strlen(desc);
@@ -1098,7 +1446,7 @@ void ui_draw_channel_description_modal(const ChannelInfo *channel, int scroll_li
         if (space_pos > 0) take = space_pos;
 
         if (line_idx >= scroll_line && drawn < max_visible) {
-            memcpy(line_buf, desc + start, take);
+            memcpy(line_buf, desc + start, (size_t)take);
             line_buf[take] = '\0';
             ui_draw_text(mx + 36, my + 144 + (drawn * 23), COLOR_TEXT_LIGHT, 14, line_buf);
             drawn++;
@@ -1116,25 +1464,24 @@ void ui_draw_channel_description_modal(const ChannelInfo *channel, int scroll_li
 void ui_draw_channel_view(const ChannelInfo *channel, const VideoList *videos,
                           int selected_tab, int selected_video_idx, int desc_modal_open,
                           int desc_scroll) {
-    vita2d_draw_rectangle(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, COLOR_BRAND_NAVY);
+    pv_fill_rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, COLOR_BRAND_NAVY);
     if (channel) {
         ui_fetch_channel_assets(channel);
     }
 
     /* Channel Banner Header (960x157) */
-    vita2d_draw_rectangle(0, 0, SCREEN_WIDTH, 157, RGBA8(16, 28, 52, 255));
+    pv_fill_rect(0, 0, SCREEN_WIDTH, 157, RGBA8(16, 28, 52, 255));
     if (channel && channel->banner_url[0] != '\0') {
-        vita2d_texture *banner_tex = ui_get_cached_thumbnail(channel->banner_url);
+        SDL_Texture *banner_tex = ui_get_cached_thumbnail(channel->banner_url);
         if (banner_tex) {
-            float bw = (float)vita2d_texture_get_width(banner_tex);
-            float bh = (float)vita2d_texture_get_height(banner_tex);
-            if (bw > 0.0f && bh > 0.0f) {
-                vita2d_draw_texture_scale(banner_tex, 0, 0, (float)SCREEN_WIDTH / bw, 157.0f / bh);
-                vita2d_draw_rectangle(0, 0, SCREEN_WIDTH, 157, RGBA8(0, 0, 0, 80));
+            int bw = 0, bh = 0;
+            if (SDL_QueryTexture(banner_tex, NULL, NULL, &bw, &bh) == 0 && bw > 0 && bh > 0) {
+                pv_draw_texture_scale(banner_tex, 0, 0, (float)SCREEN_WIDTH / (float)bw, 157.0f / (float)bh);
+                pv_fill_rect(0, 0, SCREEN_WIDTH, 157, RGBA8(0, 0, 0, 80));
             }
         }
     }
-    vita2d_draw_line(0, 157, SCREEN_WIDTH, 157, COLOR_BRAND_CYAN);
+    pv_draw_line(0, 157, SCREEN_WIDTH, 157, COLOR_BRAND_CYAN);
 
     /* Channel Squared Avatar Icon (X: 24..104, Y: 62..142) */
     float icon_x = 24.0f;
@@ -1142,16 +1489,15 @@ void ui_draw_channel_view(const ChannelInfo *channel, const VideoList *videos,
     float icon_w = 80.0f;
     float icon_h = 80.0f;
 
-    vita2d_draw_rectangle(icon_x - 3.0f, icon_y - 3.0f, icon_w + 6.0f, icon_h + 6.0f, COLOR_HIGHLIGHT_AMBER);
-    vita2d_draw_rectangle(icon_x, icon_y, icon_w, icon_h, RGBA8(8, 14, 28, 255));
+    pv_fill_rect(icon_x - 3.0f, icon_y - 3.0f, icon_w + 6.0f, icon_h + 6.0f, COLOR_HIGHLIGHT_AMBER);
+    pv_fill_rect(icon_x, icon_y, icon_w, icon_h, RGBA8(8, 14, 28, 255));
 
     if (channel && channel->avatar_url[0] != '\0') {
-        vita2d_texture *avatar_tex = ui_get_cached_thumbnail(channel->avatar_url);
+        SDL_Texture *avatar_tex = ui_get_cached_thumbnail(channel->avatar_url);
         if (avatar_tex) {
-            float aw = (float)vita2d_texture_get_width(avatar_tex);
-            float ah = (float)vita2d_texture_get_height(avatar_tex);
-            if (aw > 0.0f && ah > 0.0f) {
-                vita2d_draw_texture_scale(avatar_tex, icon_x, icon_y, icon_w / aw, icon_h / ah);
+            int aw = 0, ah = 0;
+            if (SDL_QueryTexture(avatar_tex, NULL, NULL, &aw, &ah) == 0 && aw > 0 && ah > 0) {
+                pv_draw_texture_scale(avatar_tex, icon_x, icon_y, icon_w / (float)aw, icon_h / (float)ah);
             }
         }
     }
@@ -1168,8 +1514,8 @@ void ui_draw_channel_view(const ChannelInfo *channel, const VideoList *videos,
     }
 
     /* Channel Description Snippet (Y: 158..194) */
-    vita2d_draw_rectangle(0, 158, SCREEN_WIDTH, 36, RGBA8(12, 20, 36, 245));
-    vita2d_draw_line(0, 194, SCREEN_WIDTH, 194, RGBA8(35, 55, 85, 255));
+    pv_fill_rect(0, 158, SCREEN_WIDTH, 36, RGBA8(12, 20, 36, 245));
+    pv_draw_line(0, 194, SCREEN_WIDTH, 194, RGBA8(35, 55, 85, 255));
 
     if (channel && channel->description[0] != '\0') {
         char desc_snip[120];
@@ -1222,8 +1568,8 @@ void ui_draw_channel_view(const ChannelInfo *channel, const VideoList *videos,
 
         for (int i = 0; i < visible && (offset + i) < videos->count; i++) {
             int idx = offset + i;
-            float cy = start_y + (i * (card_h + gap));
-            ui_draw_video_card(20, cy, 920, card_h, &videos->items[idx], (idx == selected_video_idx));
+            float cy = (float)(start_y + (i * (card_h + gap)));
+            ui_draw_video_card(20, cy, 920, (float)card_h, &videos->items[idx], (idx == selected_video_idx));
         }
     } else {
         ui_draw_text_centered(480.0f, 350.0f, COLOR_TEXT_DIM, 16,

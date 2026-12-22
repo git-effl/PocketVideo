@@ -2,7 +2,10 @@
 #define UI_H
 
 #include <stdint.h>
-#include <vita2d.h>
+#ifndef SDL_MAIN_HANDLED
+#define SDL_MAIN_HANDLED
+#endif
+#include <SDL2/SDL.h>
 #include <psp2/ctrl.h>
 #include <psp2/touch.h>
 #include "invidious.h"
@@ -13,6 +16,14 @@ extern "C" {
 
 #define SCREEN_WIDTH  960
 #define SCREEN_HEIGHT 544
+
+/* Little-endian ABGR8888 packed color matching SDL_PIXELFORMAT_ABGR8888 */
+#ifndef RGBA8
+#define RGBA8(r, g, b, a) ((unsigned int)(((unsigned int)(r) & 0xFFu) | \
+                                          (((unsigned int)(g) & 0xFFu) << 8) | \
+                                          (((unsigned int)(b) & 0xFFu) << 16) | \
+                                          (((unsigned int)(a) & 0xFFu) << 24)))
+#endif
 
 /* PocketVideo console color palette */
 #define COLOR_BRAND_BLUE      RGBA8(0, 114, 206, 255)
@@ -38,15 +49,15 @@ typedef enum {
     VIEW_CHANNEL_VIEW
 } AppView;
 
-extern vita2d_texture *g_tex_bg;
-extern vita2d_texture *g_tex_bubble_glass;
-extern vita2d_font *g_font_noto;  /* NotoSans-Regular.ttf for Latin, Cyrillic, Greek, Numbers & Symbols */
-extern vita2d_font *g_font_jp;    /* NotoSansJP-Regular.ttf for Japanese Kanji, Hiragana & Katakana */
-extern vita2d_font *g_font_emoji; /* Reserved; NotoColorEmoji-Regular.ttf rendered via emoji_colr */
-extern vita2d_pvf  *g_font_pvf_fallback;
+extern SDL_Texture *g_tex_bg;
+extern SDL_Texture *g_tex_bubble_glass;
 
 int ui_init(void);
 void ui_term(void);
+
+SDL_Renderer *ui_get_renderer(void);
+void ui_begin_frame(void);
+void ui_end_frame(void);
 
 void ui_draw_background(void);
 void ui_draw_text(float x, float y, unsigned int color, unsigned int size, const char *text);
@@ -61,7 +72,7 @@ void ui_draw_bubble(float cx, float cy, float radius, const char *title,
 void ui_draw_search_bar(const char *query, int is_search_mode, int search_type);
 
 /* Thumbnail & Avatar texture cache helpers */
-vita2d_texture *ui_get_cached_thumbnail(const char *video_id);
+SDL_Texture *ui_get_cached_thumbnail(const char *video_id);
 void ui_fetch_one_visible_thumbnail(const VideoList *list, int offset, int visible_count);
 void ui_fetch_channel_assets(const ChannelInfo *channel);
 void ui_clear_thumbnails(void);
@@ -70,8 +81,8 @@ void ui_clear_thumbnails(void);
 void ui_draw_video_card(float x, float y, float w, float h, const VideoItem *item, int is_focused);
 
 /* Playback view with fading HUD controls + Description button */
-void ui_draw_player_screen(const VideoItem *item, vita2d_texture *video_tex,
-                           vita2d_texture *fallback_thumb, float hud_alpha,
+void ui_draw_player_screen(const VideoItem *item, SDL_Texture *video_tex,
+                           SDL_Texture *fallback_thumb, float hud_alpha,
                            int is_paused, uint64_t cur_ms, uint64_t total_ms,
                            int desc_open, int desc_scroll, const char *player_status);
 

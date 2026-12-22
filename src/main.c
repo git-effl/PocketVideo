@@ -19,7 +19,6 @@
 #include <psp2/ime_dialog.h>
 #include <psp2/avplayer.h>
 #include <psp2/audioout.h>
-#include <psp2/gxm.h>
 #define main_log(fmt, ...) do { sceClibPrintf(fmt, ##__VA_ARGS__); printf(fmt "\n", ##__VA_ARGS__); } while (0)
 #else
 #define main_log(fmt, ...) printf(fmt "\n", ##__VA_ARGS__)
@@ -102,7 +101,7 @@ static SceWChar16 s_ime_input_buf[SCE_IME_DIALOG_MAX_TEXT_LENGTH + 1];
 
 /* Video Playback State */
 static VideoItem g_playing_item;
-static vita2d_texture *g_video_tex = NULL;
+static SDL_Texture *g_video_tex = NULL;
 static float g_player_hud_alpha = 1.0f;
 static int g_player_hud_timer = 240;
 static int g_player_paused = 0;
@@ -141,7 +140,6 @@ static void *av_alloc_tex(void *arg, uint32_t alignment, uint32_t size) {
     SceUID uid = sceKernelAllocMemBlock("AvTex", SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, aligned_size, NULL);
     void *base = NULL;
     if (uid >= 0 && sceKernelGetMemBlockBase(uid, &base) >= 0) {
-        sceGxmMapMemory(base, aligned_size, SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE);
         return base;
     }
     return memalign(256, size);
@@ -152,7 +150,6 @@ static void av_free_tex(void *arg, void *ptr) {
     if (!ptr) return;
     SceUID uid = sceKernelFindMemBlockByAddr(ptr, 0);
     if (uid >= 0) {
-        sceGxmUnmapMemory(ptr);
         sceKernelFreeMemBlock(uid);
         return;
     }
@@ -205,17 +202,14 @@ static int av_audio_thread(SceSize args, void *argp) {
 #endif
 
 static void render_loading_banner(const char *headline, const char *subtitle) {
-    vita2d_start_drawing();
-    vita2d_clear_screen();
+    ui_begin_frame();
     ui_draw_background();
     ui_draw_status_bar("PocketVideo");
     ui_draw_text_centered(480.0f, 248, COLOR_TEXT_LIGHT, 21, headline ? headline : "Loading...");
     if (subtitle) {
         ui_draw_text_centered(480.0f, 286, COLOR_BRAND_CYAN, 15, subtitle);
     }
-    vita2d_end_drawing();
-    vita2d_wait_rendering_done();
-    vita2d_swap_buffers();
+    ui_end_frame();
 }
 
 static void stop_video_playback(void) {
@@ -233,7 +227,7 @@ static void stop_video_playback(void) {
     }
 #endif
     if (g_video_tex) {
-        vita2d_free_texture(g_video_tex);
+        SDL_DestroyTexture(g_video_tex);
         g_video_tex = NULL;
     }
     g_player_paused = 0;
@@ -462,8 +456,11 @@ int main(int argc, char *argv[]) {
     (void)argc;
     (void)argv;
 
-    ui_init();
-    main_log("[Main] PocketVideo initialized.");
+    if (ui_init() != 0) {
+        main_log("[Main] Failed to initialize SDL2 software UI.");
+        return -1;
+    }
+    main_log("[Main] PocketVideo initialized (SDL2 software renderer).");
 
     render_loading_banner("Connecting to Network...", "Initializing Invidious API...");
     if (net_init() == 0) {
@@ -492,6 +489,12 @@ int main(int argc, char *argv[]) {
 
     int running = 1;
     while (running) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) {
+                running = 0;
+            }
+        }
 #ifdef __vita__
         update_keyboard();
 #endif
@@ -766,29 +769,29 @@ int main(int argc, char *argv[]) {
                     uint32_t vw = vframe.details.video.width;
                     uint32_t vh = vframe.details.video.height;
                     if (vw > 0 && vh > 0) {
-                        if (!g_video_tex ||
-                            vita2d_texture_get_width(g_video_tex) != vw ||
-                            vita2d_texture_get_height(g_video_tex) != vh) {
+                        int cur_w = 0, cur_h = 0;
+                        if (g_video_tex) {
+                            SDL_QueryTexture(g_video_tex, NULL, NULL, &cur_w, &cur_h);
+                        }
+                        if (!g_video_tex || cur_w != (int)vw || cur_h != (int)vh) {
                             if (g_video_tex) {
-                                vita2d_free_texture(g_video_tex);
+                                SDL_DestroyTexture(g_video_tex);
                                 g_video_tex = NULL;
                             }
-                            g_video_tex = vita2d_create_empty_texture_format(
-                                vw, vh, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
-                        }
-                        if (g_video_tex) {
-                            uint8_t *dst = (uint8_t *)vita2d_texture_get_datap(g_video_tex);
-                            uint32_t stride = vita2d_texture_get_stride(g_video_tex);
-                            uint32_t row_bytes = vw * 4;
-                            if (dst) {
-                                if (stride == row_bytes) {
-                                    memcpy(dst, vframe.pData, (size_t)row_bytes * vh);
-                                } else {
-                                    for (uint32_t r = 0; r < vh; r++) {
-                                        memcpy(dst + (r * stride), vframe.pData + (r * row_bytes), row_bytes);
-                                    }
+                            SDL_Renderer *renderer = ui_get_renderer();
+                            if (renderer) {
+                                g_video_tex = SDL_CreateTexture(
+                                    renderer,
+                                    SDL_PIXELFORMAT_ABGR8888,
+                                    SDL_TEXTUREACCESS_STREAMING,
+                                    (int)vw, (int)vh);
+                                if (g_video_tex) {
+                                    SDL_SetTextureBlendMode(g_video_tex, SDL_BLENDMODE_NONE);
                                 }
                             }
+                        }
+                        if (g_video_tex) {
+                            SDL_UpdateTexture(g_video_tex, NULL, vframe.pData, (int)(vw * 4u));
                         }
                     }
                 }
@@ -939,8 +942,7 @@ int main(int argc, char *argv[]) {
         }
 
         /* RENDERING */
-        vita2d_start_drawing();
-        vita2d_clear_screen();
+        ui_begin_frame();
 
         if (g_current_view == VIEW_HOME_BUBBLES) {
             ui_draw_background();
@@ -989,7 +991,7 @@ int main(int argc, char *argv[]) {
             const char *thumb_key = (g_playing_item.thumbnail_url[0] != '\0')
                                     ? g_playing_item.thumbnail_url
                                     : g_playing_item.id;
-            vita2d_texture *fallback_thumb = ui_get_cached_thumbnail(thumb_key);
+            SDL_Texture *fallback_thumb = ui_get_cached_thumbnail(thumb_key);
             ui_draw_player_screen(&g_playing_item, g_video_tex, fallback_thumb,
                                    g_player_hud_alpha, g_player_paused,
                                    g_player_cur_ms, g_player_total_ms,
@@ -1008,9 +1010,7 @@ int main(int argc, char *argv[]) {
             ui_draw_text_centered(480.0f, 440.0f, COLOR_HIGHLIGHT_AMBER, 14, "Press CIRCLE to return");
         }
 
-        vita2d_end_drawing();
-        vita2d_wait_rendering_done();
-        vita2d_swap_buffers();
+        ui_end_frame();
     }
 
     stop_video_playback();

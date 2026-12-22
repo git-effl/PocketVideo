@@ -13,6 +13,8 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3 -Wall -Wno-unused-variable -Wl,--allow-m
 include_directories(
   include
   ${VITASDK}/arm-vita-eabi/include
+  ${VITASDK}/arm-vita-eabi/include/SDL2
+  ${VITASDK}/arm-vita-eabi/include/freetype2
 )
 
 set(SOURCES
@@ -20,6 +22,7 @@ set(SOURCES
   src/network.c
   src/invidious.c
   src/ui.c
+  src/emoji_colr.c
   src/cJSON.c
   src/compat.c
 )
@@ -27,7 +30,7 @@ set(SOURCES
 add_executable(pocketvideo ${SOURCES})
 
 target_link_libraries(pocketvideo
-  vita2d
+  SDL2
   freetype
   bz2
   png
@@ -43,6 +46,9 @@ target_link_libraries(pocketvideo
   SceGxm_stub
   SceCtrl_stub
   SceTouch_stub
+  SceHid_stub
+  SceMotion_stub
+  ScePower_stub
   ScePgf_stub
   ScePvf_stub
   SceCommonDialog_stub
@@ -50,8 +56,11 @@ target_link_libraries(pocketvideo
   SceNet_stub
   SceNetCtl_stub
   SceAudio_stub
+  SceAudioIn_stub
   SceSysmodule_stub
   SceAppMgr_stub
+  SceAppUtil_stub
+  SceProcessmgr_stub
   SceAvPlayer_stub
   m
 )
@@ -65,7 +74,9 @@ vita_create_vpk(PocketVideo.vpk "PKTV00001" eboot.bin
   FILE sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
   FILE sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
   FILE sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
-  FILE assets/fonts/NotoSansSymbols2-Regular.ttf assets/fonts/NotoSansSymbols2-Regular.ttf
+  FILE assets/fonts/NotoSans-Regular.ttf assets/fonts/NotoSans-Regular.ttf
+  FILE assets/fonts/NotoColorEmoji-Regular.ttf assets/fonts/NotoColorEmoji-Regular.ttf
+  FILE assets/fonts/NotoSansJP-Regular.ttf assets/fonts/NotoSansJP-Regular.ttf
   FILE assets/textures/bg.png assets/textures/bg.png
   FILE assets/textures/bubble_glass.png assets/textures/bubble_glass.png
   FILE assets/sounds/bubble_pop.wav assets/sounds/bubble_pop.wav

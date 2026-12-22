@@ -1,5 +1,6 @@
 #include "emoji_colr.h"
-#include <vita2d.h>
+#include "ui.h"
+#include <SDL2/SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,7 +44,7 @@ typedef struct {
 typedef struct {
     uint32_t cp;
     uint32_t last_used;
-    vita2d_texture *tex;
+    SDL_Texture *tex;
 } EmojiCacheEntry;
 
 static FT_Library s_ft_lib = NULL;
@@ -601,8 +602,9 @@ static void render_paint_into(uint32_t paint_off, const ColrAffine *m,
     }
 }
 
-static vita2d_texture *render_emoji_texture(uint32_t cp) {
-    if (!s_ready || !s_ft_face) return NULL;
+static SDL_Texture *render_emoji_texture(uint32_t cp) {
+    SDL_Renderer *renderer = ui_get_renderer();
+    if (!s_ready || !s_ft_face || !renderer) return NULL;
     FT_UInt gid = FT_Get_Char_Index(s_ft_face, (FT_ULong)cp);
     if (gid == 0) return NULL;
     uint32_t root_paint = find_base_glyph_paint((uint16_t)gid);
@@ -610,46 +612,54 @@ static vita2d_texture *render_emoji_texture(uint32_t cp) {
 
     float *canvas = (float *)calloc((size_t)EMOJI_RASTER_PX * EMOJI_RASTER_PX * 4, sizeof(float));
     uint8_t *mask = (uint8_t *)malloc((size_t)EMOJI_RASTER_PX * EMOJI_RASTER_PX);
-    if (!canvas || !mask) {
+    uint8_t *pixels = (uint8_t *)malloc((size_t)EMOJI_RASTER_PX * EMOJI_RASTER_PX * 4);
+    if (!canvas || !mask || !pixels) {
         free(canvas);
         free(mask);
+        free(pixels);
         return NULL;
     }
 
     ColrAffine ident = affine_identity();
     render_paint_into(root_paint, &ident, canvas, mask, 0);
 
-    vita2d_texture *tex = vita2d_create_empty_texture_format(
-        EMOJI_RASTER_PX, EMOJI_RASTER_PX, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
-    if (tex) {
-        uint8_t *dst = (uint8_t *)vita2d_texture_get_datap(tex);
-        uint32_t stride = vita2d_texture_get_stride(tex);
-        if (dst) {
-            for (int py = 0; py < EMOJI_RASTER_PX; py++) {
-                uint8_t *row = dst + ((size_t)py * stride);
-                for (int px = 0; px < EMOJI_RASTER_PX; px++) {
-                    const float *p = canvas + ((size_t)py * EMOJI_RASTER_PX + px) * 4;
-                    float a = p[3];
-                    if (a > 1e-4f) {
-                        float r = fminf(1.0f, fmaxf(0.0f, p[0] / a));
-                        float g = fminf(1.0f, fmaxf(0.0f, p[1] / a));
-                        float b = fminf(1.0f, fmaxf(0.0f, p[2] / a));
-                        float ca = fminf(1.0f, fmaxf(0.0f, a));
-                        row[px * 4 + 0] = (uint8_t)lroundf(r * 255.0f);
-                        row[px * 4 + 1] = (uint8_t)lroundf(g * 255.0f);
-                        row[px * 4 + 2] = (uint8_t)lroundf(b * 255.0f);
-                        row[px * 4 + 3] = (uint8_t)lroundf(ca * 255.0f);
-                    } else {
-                        row[px * 4 + 0] = 0;
-                        row[px * 4 + 1] = 0;
-                        row[px * 4 + 2] = 0;
-                        row[px * 4 + 3] = 0;
-                    }
-                }
+    for (int py = 0; py < EMOJI_RASTER_PX; py++) {
+        uint8_t *row = pixels + ((size_t)py * EMOJI_RASTER_PX * 4);
+        for (int px = 0; px < EMOJI_RASTER_PX; px++) {
+            const float *p = canvas + ((size_t)py * EMOJI_RASTER_PX + px) * 4;
+            float a = p[3];
+            if (a > 1e-4f) {
+                float r = fminf(1.0f, fmaxf(0.0f, p[0] / a));
+                float g = fminf(1.0f, fmaxf(0.0f, p[1] / a));
+                float b = fminf(1.0f, fmaxf(0.0f, p[2] / a));
+                float ca = fminf(1.0f, fmaxf(0.0f, a));
+                row[px * 4 + 0] = (uint8_t)lroundf(r * 255.0f);
+                row[px * 4 + 1] = (uint8_t)lroundf(g * 255.0f);
+                row[px * 4 + 2] = (uint8_t)lroundf(b * 255.0f);
+                row[px * 4 + 3] = (uint8_t)lroundf(ca * 255.0f);
+            } else {
+                row[px * 4 + 0] = 0;
+                row[px * 4 + 1] = 0;
+                row[px * 4 + 2] = 0;
+                row[px * 4 + 3] = 0;
             }
         }
     }
 
+    SDL_Texture *tex = SDL_CreateTexture(renderer,
+                                         SDL_PIXELFORMAT_ABGR8888,
+                                         SDL_TEXTUREACCESS_STATIC,
+                                         EMOJI_RASTER_PX, EMOJI_RASTER_PX);
+    if (tex) {
+        if (SDL_UpdateTexture(tex, NULL, pixels, EMOJI_RASTER_PX * 4) != 0) {
+            SDL_DestroyTexture(tex);
+            tex = NULL;
+        } else {
+            SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+        }
+    }
+
+    free(pixels);
     free(canvas);
     free(mask);
     return tex;
@@ -726,7 +736,7 @@ void emoji_colr_term(void) {
 #ifdef EMOJI_HAS_FT
     for (int i = 0; i < EMOJI_CACHE_SIZE; i++) {
         if (s_cache[i].tex) {
-            vita2d_free_texture(s_cache[i].tex);
+            SDL_DestroyTexture(s_cache[i].tex);
             s_cache[i].tex = NULL;
         }
         s_cache[i].cp = 0;
@@ -785,10 +795,10 @@ void emoji_colr_draw(uint32_t cp, float x, float y, unsigned int size, unsigned 
 
     if (found < 0) {
         int slot = (empty_idx >= 0) ? empty_idx : lru_idx;
-        vita2d_texture *tex = render_emoji_texture(cp);
+        SDL_Texture *tex = render_emoji_texture(cp);
         if (!tex) return;
         if (s_cache[slot].tex) {
-            vita2d_free_texture(s_cache[slot].tex);
+            SDL_DestroyTexture(s_cache[slot].tex);
         }
         s_cache[slot].cp = cp;
         s_cache[slot].tex = tex;
@@ -796,13 +806,19 @@ void emoji_colr_draw(uint32_t cp, float x, float y, unsigned int size, unsigned 
     }
 
     s_cache[found].last_used = ++s_use_tick;
+    SDL_Renderer *renderer = ui_get_renderer();
+    if (!renderer) return;
     float draw_px = (float)size * (EMOJI_ADV_UNITS / EMOJI_UPEM);
-    float tex_scale = draw_px / (float)EMOJI_RASTER_PX;
     float top_y = y - ((float)size * (EMOJI_Y_MAX / EMOJI_UPEM));
-    uint8_t alpha = (uint8_t)((color >> 24) & 0xFF);
-    vita2d_draw_texture_tint_scale(s_cache[found].tex, x, top_y,
-                                   tex_scale, tex_scale,
-                                   RGBA8(255, 255, 255, alpha));
+    Uint8 alpha = (Uint8)((color >> 24) & 0xFFu);
+    SDL_SetTextureColorMod(s_cache[found].tex, 255, 255, 255);
+    SDL_SetTextureAlphaMod(s_cache[found].tex, alpha);
+    SDL_Rect dst;
+    dst.x = (int)lroundf(x);
+    dst.y = (int)lroundf(top_y);
+    dst.w = (int)lroundf(draw_px);
+    dst.h = (int)lroundf(draw_px);
+    SDL_RenderCopy(renderer, s_cache[found].tex, NULL, &dst);
 #else
     (void)cp; (void)x; (void)y; (void)size; (void)color;
 #endif
