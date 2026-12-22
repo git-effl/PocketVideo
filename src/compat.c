@@ -24,3 +24,48 @@ int sceKernelGetRandomNumber(void *output, unsigned int size) {
 int getentropy(void *buffer, size_t length) {
     return sceKernelGetRandomNumber(buffer, (unsigned int)length);
 }
+
+/*
+ * VitaSDK's prebuilt libSDL2.a is compiled with vitaGL support enabled, so
+ * SDL_vitagles_vgl.c.obj and SDL_vitamessagebox.c.obj reference these vitaGL /
+ * OpenGL ES symbols at link time even when PocketVideo runs strictly with
+ * SDL_RENDERER_SOFTWARE (CPU framebuffer). Providing weak no-op stubs lets us
+ * link cleanly without pulling in vitaGL / GPU shader dependencies.
+ */
+#if defined(__GNUC__)
+#define PV_WEAK __attribute__((weak))
+#else
+#define PV_WEAK
+#endif
+
+PV_WEAK unsigned char vglInitExtended(int legacy_pool_size, int width, int height,
+                                      int ram_threshold, int msaa) {
+    (void)legacy_pool_size; (void)width; (void)height;
+    (void)ram_threshold; (void)msaa;
+    return 0;
+}
+
+PV_WEAK void vglSwapBuffers(unsigned char has_commondialog) {
+    (void)has_commondialog;
+}
+
+PV_WEAK void *vglGetProcAddress(const char *name) {
+    (void)name;
+    return NULL;
+}
+
+PV_WEAK void glFinish(void) {
+}
+
+PV_WEAK void glClearColor(float r, float g, float b, float a) {
+    (void)r; (void)g; (void)b; (void)a;
+}
+
+PV_WEAK void glClear(unsigned int mask) {
+    (void)mask;
+}
+
+PV_WEAK unsigned int eglSwapInterval(void *dpy, int interval) {
+    (void)dpy; (void)interval;
+    return 0;
+}
