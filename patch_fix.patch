@@ -3,7 +3,6 @@ index a1eb890..61563ae 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -68,7 +68,5 @@ vita_create_vpk(PocketVideo.vpk "PKTV00001" eboot.bin
-   FILE assets/textures/bubble_glass.png assets/textures/bubble_glass.png
    FILE assets/sounds/bubble_pop.wav assets/sounds/bubble_pop.wav
    FILE assets/sounds/peel.wav assets/sounds/peel.wav
 -  FILE assets/openssl.cnf assets/openssl.cnf
@@ -15,7 +14,6 @@ index 0fb2d92..b720f10 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -28,8 +28,6 @@ all: $(TARGET).vpk
- 		--add assets/textures/bubble_glass.png=assets/textures/bubble_glass.png \
  		--add assets/sounds/bubble_pop.wav=assets/sounds/bubble_pop.wav \
  		--add assets/sounds/peel.wav=assets/sounds/peel.wav \
 -		--add assets/openssl.cnf=assets/openssl.cnf \

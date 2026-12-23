@@ -21,8 +21,7 @@
   #endif
 #endif
 
-SDL_Texture *g_tex_bg           = NULL;
-SDL_Texture *g_tex_bubble_glass = NULL;
+SDL_Texture *g_tex_bg = NULL;
 
 static SDL_Window   *s_window           = NULL;
 static SDL_Renderer *s_renderer         = NULL;
@@ -474,9 +473,6 @@ int ui_init(void) {
     g_tex_bg = load_png_file("app0:assets/textures/bg.png");
     if (!g_tex_bg) g_tex_bg = load_png_file("assets/textures/bg.png");
 
-    g_tex_bubble_glass = load_png_file("app0:assets/textures/bubble_glass.png");
-    if (!g_tex_bubble_glass) g_tex_bubble_glass = load_png_file("assets/textures/bubble_glass.png");
-
     return 0;
 }
 
@@ -510,9 +506,8 @@ void ui_term(void) {
     if (s_ft_jp)   { FT_Done_Face(s_ft_jp);      s_ft_jp = NULL; }
     if (s_ft_lib)  { FT_Done_FreeType(s_ft_lib); s_ft_lib = NULL; }
 #endif
-    if (g_tex_bg)           { SDL_DestroyTexture(g_tex_bg);           g_tex_bg = NULL; }
-    if (g_tex_bubble_glass) { SDL_DestroyTexture(g_tex_bubble_glass); g_tex_bubble_glass = NULL; }
-    if (s_renderer)         { SDL_DestroyRenderer(s_renderer);        s_renderer = NULL; }
+    if (g_tex_bg)   { SDL_DestroyTexture(g_tex_bg);   g_tex_bg = NULL; }
+    if (s_renderer) { SDL_DestroyRenderer(s_renderer); s_renderer = NULL; }
     if (s_window)           { SDL_DestroyWindow(s_window);            s_window = NULL; }
     SDL_Quit();
 }
@@ -922,15 +917,7 @@ void ui_draw_bubble(float cx, float cy, float radius, const char *title,
 
     pv_fill_circle(cx, cy, r, base_col);
 
-    if (g_tex_bubble_glass) {
-        int gw = 0, gh = 0;
-        if (SDL_QueryTexture(g_tex_bubble_glass, NULL, NULL, &gw, &gh) == 0 && gw > 0) {
-            float scale = (r * 2.0f) / (float)gw;
-            pv_draw_texture_scale(g_tex_bubble_glass, cx - r, cy - r, scale, scale);
-        }
-    } else {
-        pv_fill_circle(cx - (r * 0.22f), cy - (r * 0.25f), r * 0.42f, COLOR_GLASS_SHEEN);
-    }
+    pv_fill_circle(cx - (r * 0.22f), cy - (r * 0.25f), r * 0.42f, COLOR_GLASS_SHEEN);
 
     if (title) {
         ui_draw_text_centered(cx, cy + r + 24.0f, COLOR_TEXT_LIGHT, 16, title);

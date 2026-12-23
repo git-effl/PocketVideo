@@ -50,7 +50,6 @@ typedef enum {
 } AppView;
 
 extern SDL_Texture *g_tex_bg;
-extern SDL_Texture *g_tex_bubble_glass;
 
 int ui_init(void);
 void ui_term(void);

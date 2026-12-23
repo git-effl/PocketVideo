@@ -32,7 +32,6 @@ all: $(TARGET).vpk
 		--add assets/fonts/NotoColorEmoji-Regular.ttf=assets/fonts/NotoColorEmoji-Regular.ttf \
 		--add assets/fonts/NotoSansJP-Regular.ttf=assets/fonts/NotoSansJP-Regular.ttf \
 		--add assets/textures/bg.png=assets/textures/bg.png \
-		--add assets/textures/bubble_glass.png=assets/textures/bubble_glass.png \
 		--add assets/sounds/bubble_pop.wav=assets/sounds/bubble_pop.wav \
 		--add assets/sounds/peel.wav=assets/sounds/peel.wav \
 		--add assets/openssl.cnf=assets/openssl.cnf \

@@ -78,7 +78,6 @@ vita_create_vpk(PocketVideo.vpk "PKTV00001" eboot.bin
   FILE assets/fonts/NotoColorEmoji-Regular.ttf assets/fonts/NotoColorEmoji-Regular.ttf
   FILE assets/fonts/NotoSansJP-Regular.ttf assets/fonts/NotoSansJP-Regular.ttf
   FILE assets/textures/bg.png assets/textures/bg.png
-  FILE assets/textures/bubble_glass.png assets/textures/bubble_glass.png
   FILE assets/sounds/bubble_pop.wav assets/sounds/bubble_pop.wav
   FILE assets/sounds/peel.wav assets/sounds/peel.wav
   FILE assets/openssl.cnf assets/openssl.cnf
